@@ -17,4 +17,4 @@ function executable(client, credential, root) {
   const nextCommand = command(client, credential, root);
   return { nextCommand, nextInstruction: instruction + '\n下一步直接执行：' + nextCommand };
 }
-module.exports = { instruction, step, idle, executable };
+module.exports = { instruction, step, idle, command, executable };

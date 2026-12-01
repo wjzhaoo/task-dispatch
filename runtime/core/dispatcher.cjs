@@ -1,5 +1,5 @@
 'use strict';
-const {bindingKey,workerId:validateWorkerId,matches}=require('./bindings.cjs');
+const {bindingKey,workerId:validateWorkerId,matches,restoreStandby}=require('./bindings.cjs');
 const attempts = require('./attempts.cjs');
 // [AI-added] 2026-09-12 11:00
 
@@ -97,7 +97,12 @@ class Dispatcher {
   }
   pause(projectId, paused) {
     if (!paused && this.store.state.projects[projectId]?.archivedAt) throw Error('Restore archived project before resuming');
-    this.store.change(s => { if (!s.projects[projectId]) throw Error('Unknown project'); s.projects[projectId].paused = !!paused; });
+    this.store.change(s => {
+      const project = s.projects[projectId];
+      if (!project) throw Error('Unknown project');
+      if (project.paused && !paused) require('./resume-wake.cjs').schedule(project);
+      project.paused = !!paused;
+    });
   }
   finishProject(projectId, reopen = false) {
     if (this.active.has(projectId)) throw Error('Project still running');
@@ -299,6 +304,7 @@ class Dispatcher {
       else if (run.delivery) continue;
       else this.block(p.id, t.id, run.id, 'uncertain', 'Service stopped before a durable receipt; reconcile agent before retry');
     }
+    for (const project of Object.values(this.store.state.projects)) require('./lifecycle.cjs').recoverStandby(this.store, project);
   }
   receiptPath(runId) { return path.join(this.store.root, 'receipts', runId + '.json'); }
   block(projectId, taskId, runId, state, error) {
@@ -308,6 +314,7 @@ class Dispatcher {
       if (run.id !== runId || run.settled) return;
       applied = true;
       t.state = state; t.error = error; t.resumePhase = run.role==='reviewer'?'brain':run.role; run.settled = true; run.settledAt = new Date().toISOString(); run.outcome = state;
+      restoreStandby(s.projects[projectId], bindingKey(run), run.claimedBy);
       this.store.event(s, state, { projectId, taskId, attemptId: runId, error });
     });
     // [AI-added] 2026-09-19: scope rejections escalate through scope_attention; every other
@@ -346,6 +353,7 @@ class Dispatcher {
           task.attempts.at(-1).artifactId = candidate.id;
           task.attempts.at(-1).settledAt = new Date().toISOString();
           task.attempts.at(-1).submissionHash = sha(receipt.text);
+          restoreStandby(s.projects[projectId], bindingKey(run), run.claimedBy);
           this.store.event(s, 'worker_submitted', { projectId, taskId, attemptId: runId, artifactId: candidate.id });
         });
         if(result.status==='blocked'){
@@ -375,6 +383,7 @@ class Dispatcher {
           task.attempts.at(-1).settled = true;
           task.attempts.at(-1).settledAt = new Date().toISOString();
           task.attempts.at(-1).submissionHash = sha(receipt.text);
+          restoreStandby(s.projects[projectId], bindingKey(run), run.claimedBy);
           this.store.event(s, 'review_decision', { projectId, taskId, attemptId: runId, role:run.role, verdict: result.verdict, artifactId: task.artifactId });
         });
         // [AI-added] 2026-09-19: Review verdicts that block the task escalate to the brain too.

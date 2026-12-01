@@ -103,8 +103,8 @@ test('OpenCode supports all roles, preserves explicit model and never falls back
   assert.equal(f.binding.continuation,undefined);
   await assert.rejects(configure(f.wake,f.identity,{provider:'opencode',noWake:true}),/wait-only/);
 });
-test('CodeArts and DSH support every role without falling back to wait',async()=>{
-  for(const role of ['brain','reviewer','worker'])for(const provider of ['codearts','dsh']){
+test('CodeArts, Antigravity and DSH support every role without falling back to wait',async()=>{
+  for(const role of ['brain','reviewer','worker'])for(const provider of ['codearts','antigravity','dsh']){
     const f=fixture({[provider]:info},role);
     assert.equal((await configure(f.wake,f.identity,{provider})).nextAction,'park');
     assert.equal(f.binding.wake.workspace,process.cwd());

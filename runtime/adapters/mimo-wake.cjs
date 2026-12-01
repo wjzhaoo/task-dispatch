@@ -198,7 +198,17 @@ class MimoWake {
 class WakeProviders {
   // [AI-added] 2026-09-15 18:56
   // [AI-added] 2026-09-14 09:43
-constructor(options = {}) { const qoder = new (require('./qoder-wake.cjs').QoderWake)(options.qoder); const opencode = new (require('./opencode-wake.cjs').OpenCodeWake)(options.opencode); this.adapters = { dsh: new (require('./dsh-wake.cjs').DshWake)(options.dsh), codearts: new (require('./codearts-wake.cjs').CodeArtsWake)(options.codearts), codex: new (require('./codex-wake.cjs').CodexWake)(), mimo: new MimoWake(options.mimo), qoder, opencode }; }
+  constructor(options = {}) {
+    this.adapters = {
+      codex: new (require('./codex-wake.cjs').CodexWake)(),
+      mimo: new MimoWake(options.mimo),
+      qoder: new (require('./qoder-wake.cjs').QoderWake)(options.qoder),
+      codearts: new (require('./codearts-wake.cjs').CodeArtsWake)(options.codearts),
+      opencode: new (require('./opencode-wake.cjs').OpenCodeWake)(options.opencode),
+      antigravity: new (require('./antigravity-wake.cjs').AntigravityWake)(options.antigravity),
+      dsh: new (require('./dsh-wake.cjs').DshWake)(options.dsh)
+    };
+  }
   forProvider(provider) { provider=require('../core/platforms.cjs').normalizeProvider(provider);if (!Object.hasOwn(this.adapters, provider)) throw Error('Wake provider not connected: ' + provider); return this.adapters[provider]; }
 }
 module.exports = { MimoWake, WakeProviders, effectivePermission };

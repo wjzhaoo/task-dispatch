@@ -64,7 +64,7 @@ function summary(state, projectId) {
   const activityGroups=[],totals=[];
   for(const p of Object.values(state.projects).filter(p=>!projectId||p.id===projectId)){
     const records=require('./brain-activities.cjs').records(p);
-    for(const {record:r} of records.filter(x=>x.kind==='activity'))activityGroups.push({projectId:p.id,activityId:r.id,kind:r.kind,source:r.source,startedAt:r.startedAt,endedAt:r.settledAt||null,usage:r.usage||r.observedUsage||null,observation:observation(r)});
+    for(const {record:r} of records.filter(x=>x.kind==='activity'))activityGroups.push({projectId:p.id,activityId:r.id,clientId:r.clientId,kind:r.kind,source:r.source,startedAt:r.startedAt,endedAt:r.settledAt||null,usage:r.usage||r.observedUsage||null,observation:observation(r)});
     const measured=records.filter(x=>x.record.usage),untracked=records.filter(x=>!x.record.usage&&!x.record.observedUsage);
     const ledger=[...new Map((p.usageLedger||[]).map(e=>[e.id,e])).values()],observed=Object.fromEntries(fields.map(f=>[f,!ledger.length||ledger.some(e=>e[f]==null)?null:ledger.reduce((n,e)=>n+e[f],0)]));
     totals.push({projectId:p.id,observedUniqueTokens:observed,reportedRecords:measured.length,reportedTotals:measured.length===1?measured[0].record.usage:null,combinedTokens:null,complete:false,coverage:{records:records.length,unknown:untracked.length,observedEvents:ledger.length,conflictingEvents:ledger.filter(e=>e.owners.length>1).length,unallocatedEvents:ledger.filter(e=>!e.owners.length).length},note:'Reported and observed amounts are not added; cross-record billing overlap is unverified. Unrecorded conversation remains uncovered.'});

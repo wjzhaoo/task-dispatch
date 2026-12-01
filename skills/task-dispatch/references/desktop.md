@@ -4,6 +4,7 @@
 
 ```powershell
 node "<客户端脚本>" connect --provider codex --role brain
+node "<客户端脚本>" connect --provider antigravity --role brain
 node "<客户端脚本>" connect --provider mimo --role reviewer --session-id "<宿主真实会话 ID>"
 node "<客户端脚本>" connect --provider qoder --role worker --worker-id "<编号>" --invitation-id "<邀请中的一次性 ID>"
 node "<客户端脚本>" connect --provider opencode --role worker --worker-id "<编号>" --session-id "<宿主真实 ses_ ID>"
@@ -12,11 +13,11 @@ node "<客户端脚本>" connect --provider codearts --role worker --worker-id "
 
 在项目真实工作目录执行邀请命令，保留邀请中的角色、执行员编号、能力、工作区、服务目录和邀请 ID。普通接入以当前 cwd 为工作区，自动保存独立凭据至受保护的 `.task-dispatch/runtime/`；显式 `--data` 仍可覆盖服务目录。凭据和 token 不向聊天或其他角色展示，不共用其他会话的凭据。
 
-Codex 仅在已明确选择 codex 后读取 CODEX_THREAD_ID；服务从该真实会话记录定位当前 turnId，核实会话工作目录；也可显式补充真实 `--turn-id`。MiMo 使用宿主真实 session ID，自动读取成功消息中的模型信息；缺失时补充已确认的 `--model provider/model`。MiMo 适配器遵守宿主已有权限偏好，不替用户批准请求。Qoder/QoderCN 使用当前邀请的握手记录与常驻 App Plugin，见 [Qoder 原会话接入](qoder.md)；OpenCode 使用真实 ses_ ID、可读本地会话数据和官方 CLI，见 [OpenCode 原会话接入](opencode.md)。CodeArts 的所有角色使用独立 Hook bridge，见 [CodeArts 原会话接入](codearts.md)，不能改传 opencode。DSH 使用本机 Remote API 和真实 session ID，沿用会话模型，见 [DSH 接入](dsh.md)。其他合法 worker 平台使用 wait，不支持 wake 的 brain/reviewer 平台会明确拒绝。
+Codex 仅在已明确选择 codex 后读取 CODEX_THREAD_ID；服务从该真实会话记录定位当前 turnId，核实会话工作目录；也可显式补充真实 `--turn-id`。MiMo 使用宿主真实 session ID，自动读取成功消息中的模型信息；缺失时补充已确认的 `--model provider/model`。MiMo 适配器遵守宿主已有权限偏好，不替用户批准请求。Qoder/QoderCN 使用当前邀请的握手记录与常驻 App Plugin，见 [Qoder 原会话接入](qoder.md)；OpenCode 使用真实 ses_ ID、可读本地会话数据和官方 CLI，见 [OpenCode 原会话接入](opencode.md)。CodeArts 的所有角色使用独立 Hook bridge，见 [CodeArts 原会话接入](codearts.md)，不能改传 opencode。DSH 使用本机 Remote API 和真实 session ID，沿用会话模型，见 [DSH 接入](dsh.md)。Antigravity App 从当前会话取得 ANTIGRAVITY_CONVERSATION_ID，使用已启用的 Sidecar 唤醒，见 [Antigravity 接入](antigravity.md)。其他合法 worker 平台使用 wait，不支持 wake 的 brain/reviewer 平台会明确拒绝。
 
 connect 自动完成真实会话核验、注册、续接配置和待命，返回最终结果；无需再手工配置唤醒或重复查询 status。服务已启动时，客户端只请求轻量 `/ready` 和一次 `connect`；绑定和待命在一个同步事务中提交。宿主核验在事务前执行，失败不会发布新绑定。相同有效绑定的重连复用核验结果和凭据，不重复写入状态、凭据和连接描述。
 
-- `job` / `nextAction:work`：立即处理正式任务，按角色协议提交，然后实际 `resume`。
+- `job` / `nextAction:work`：处理正式任务并提交。回执返回 `parked:true` 时已登记待命，返回 `nextAction:claim` 时继续领取。旧版回执要求 `park` 或 `resume` 时执行对应命令。
 - `parked:true`：已待命，结束当前回合，等待服务唤醒。
 - `nextAction:wait`：实际执行 `resume --seconds 60`，由本地进程阻塞等待；宿主工具超时至少 90 秒。有进程会话 ID 就续等原进程，不重复启动等待。
 - `nextAction:attention`：展示具体错误，只补缺项，不循环重试。

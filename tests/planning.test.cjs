@@ -46,11 +46,11 @@ test('auxiliary claims carry platform-neutral continuation instructions on wake 
  for(const provider of ['codex','qoder',undefined,'mimo']){
   x.store.change(s=>{s.projects[x.brain.projectId].bindings.brain.provider=provider; s.projects[x.brain.projectId].bindings.brain.wake=provider?{provider,threadId:'brain',turnId:'turn',...(provider==='qoder'?{workspace:x.p().workspace}:{})}:null;});
   const job=x.desktop.claim(x.brain),original=require('../runtime/core/planning.cjs').job(x.p());
-  if(provider)assert.match(job.prompt,/成功后必须.*实际执行 park/);
+  if(provider)assert.match(job.prompt,/parked:true 时结束本回合。回执未给出下一步或要求 park.*实际执行 park/);
   else assert.equal(job.prompt,original.prompt);
   x.store.change(s=>{s.projects[x.brain.projectId].tasks.D03.scopeAlert={id:'alert',message:'test'};});
   const scope=x.desktop.claim(x.brain),originalScope=require('../runtime/core/scope-recovery.cjs').job(x.p());
-  if(provider)assert.match(scope.prompt,/成功后必须.*实际执行 park/);
+  if(provider)assert.match(scope.prompt,/parked:true 时结束本回合。回执未给出下一步或要求 park.*实际执行 park/);
   else assert.equal(scope.prompt,originalScope.prompt);
   x.store.change(s=>{delete s.projects[x.brain.projectId].tasks.D03.scopeAlert;});
  }

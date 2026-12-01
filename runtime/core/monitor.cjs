@@ -94,6 +94,9 @@ class Monitor extends EventEmitter {
     const bindings = new Set();
     for (const p of Object.values(state.projects)) {
       this.changed(p.id, 'project_state', { status: p.completedAt ? 'completed' : p.paused ? 'paused' : p.startup?.state || 'active' }, { projectId: p.id }, initial);
+      const resume = p.resumeWake;
+      if (resume) this.changed(resume.marker, 'wake_state', {status:resume.status,error:resume.error,summary:'Web 继续原任务'},
+        {projectId:p.id,binding:resume.key,clientId:resume.clientId,provider:'codex',correlationId:resume.workId}, initial);
       for (const [key, b] of Object.entries(p.bindings || {})) {
         const id = `${p.id}/${key}/${b.clientId}`; bindings.add(id);
         this.changed(id, 'connection_state', { status: b.wake ? b.armed ? 'armed' : 'not_parked' : b.provider && continuationMode(b.provider)==='wait' ? 'wait' : 'unconfigured', provider: b.provider || 'unknown' }, { projectId: p.id, binding: key, clientId: b.clientId }, initial);

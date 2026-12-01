@@ -2,32 +2,55 @@
 const {id}=require('./storage.cjs');
 // [AI-added] 2026-09-21 09:38: Resolved predecessors are terminal, while only accepted work opens a new closeout stage.
 const {terminal}=require('./task-state.cjs');
+const {bindingKey,restoreStandby}=require('./bindings.cjs');
 
 // A durable project-level obligation, separate from immutable review candidates.
 function reconcile(store, projectId) {
   const p=store.state.projects[projectId];
-  if (!p || p.mode!=='desktop' || p.completedAt) return;
+  if (!p || p.mode!=='desktop' || p.completedAt || p.archivedAt) return;
   if (p.goals && !p.activeGoalId) return;
   const covered=new Set((p.planningHistory||[]).flatMap(x=>x.acceptedTaskIds));
   const missing=Object.values(p.tasks).filter(t=>(!p.goals||t.goalId===p.activeGoalId)&&t.state==='accepted'&&!covered.has(t.id)&&!p.planning?.acceptedTaskIds.includes(t.id)).map(t=>t.id);
-  if (!missing.length) return;
+  // A reset invalidates its frozen stage. After Continue, the brain must register the existing tasks again.
+  const resetTasks = !p.paused && p.startup?.state === 'started' && p.planning?.state !== 'blocked' && !require('./stage-review.cjs').active(p)
+    ? Object.values(p.tasks).filter(t => t.lastResetId && !t.roundId && t.state === 'ready' && (!p.goals || t.goalId === p.activeGoalId))
+    : [];
+  const newResets = resetTasks.filter(t => !p.planning?.resetTaskIds?.includes(t.id));
+  if (!missing.length && !newResets.length) return;
   store.change(s=>{
     const q=s.projects[projectId];
     q.planning ||= {id:id(),state:'pending',acceptedTaskIds:[],createdAt:new Date().toISOString(),...(q.goals?{goalId:q.activeGoalId}:{})};
     q.planning.acceptedTaskIds.push(...missing);
-    if(q.bindings?.brain?.wake){q.bindings.brain.armed=true;q.bindings.brain.armedAt=new Date().toISOString();}
-    store.event(s,'planning_required',{projectId,planningId:q.planning.id,acceptedTaskIds:missing});
+    if (newResets.length) {
+      q.planning.resetTaskIds = resetTasks.map(t => t.id);
+      const peers = new Set(['reviewer', ...resetTasks.map(t => bindingKey({ role: 'worker', workerId: t.currentWorkerId }))]);
+      for (const key of peers) {
+        const b = q.bindings?.[key];
+        if (b?.armed === false && !q.handovers?.[key]) restoreStandby(q, key, b.clientId);
+      }
+    }
+    restoreStandby(q, 'brain', q.bindings?.brain?.clientId);
+    store.event(s,'planning_required',{projectId,planningId:q.planning.id,acceptedTaskIds:missing,...(newResets.length ? {resetTaskIds:q.planning.resetTaskIds} : {})});
   });
 }
 function job(p) {
   if (!p.planning || p.planning.state!=='pending') return null;
+  if (p.planning.resetTaskIds?.length) {
+    const goal = require('./goals.cjs').current(p);
+    if (p.goals && (!goal || p.planning.goalId !== goal.id)) return null;
+    const taskIds = p.planning.resetTaskIds;
+    return { kind: 'planning', projectId: p.id, planningId: p.planning.id, role: 'brain', cwd: p.workspace,
+      ...(goal ? { goalId: goal.id, brief: { goalId: goal.id, title: goal.title, objective: goal.objective } } : {}),
+      acceptedTaskIds: p.planning.acceptedTaskIds, needsAttention: !!p.planning.needsAttention, resetTaskIds: taskIds,
+      prompt: `Web 已重置任务 ${taskIds.join('、')} 并继续项目。读取 status 中的现有任务定义及依赖，复用这些任务 ID，用新的 stageId 和 roundId 调用 stage-register 登记下一完整阶段。保留历史验收记录。无法推进时用 closeout 记录具体阻塞。` };
+  }
   if (p.goals) {
     const goal = require('./goals.cjs').current(p);
     if (!goal || p.planning.goalId !== goal.id) return null;
     const prefix = 'g' + goal.id.replace('goal-', '').slice(0, 8) + '-';
     return { kind: 'planning', projectId: p.id, goalId: goal.id, planningId: p.planning.id, role: 'brain', cwd: p.workspace,
       acceptedTaskIds: p.planning.acceptedTaskIds, needsAttention: !!p.planning.needsAttention, brief: { goalId: goal.id, title: goal.title, objective: goal.objective },
-      prompt: `用户已明确授权当前目标开始，其他排队目标暂不处理。目标 ${goal.id}：${goal.title}\n目标与验收要求：\n${goal.objective}\n读取项目规则、status.staffing 和 reviewStages，复用已配置成员，不重复 staff、邀请或等待开始。任务和阶段编号须在项目内唯一，建议使用 ${prefix} 前缀；plan 与 stage-register 可传 goalId=${goal.id}，服务也会核对并自动关联当前目标。大脑只负责规划、派发与整体终审，执行员实现、初审端独立初审。阶段有问题时追加关联修复任务并复审，不改旧契约。达到本目标全部验收要求且所有任务通过或明确解决后，实际执行 finish-goal --goal ${goal.id} --summary <验收摘要>，随后 resume；服务会处理下一个已授权目标。队列为空时待命，不调用 finish-project，不因空队列宣称验收完成。无法推进时 closeout outcome=blocked 报告具体原因。` };
+      prompt: `用户已明确授权当前目标开始，其他排队目标暂不处理。目标 ${goal.id}：${goal.title}\n目标与验收要求：\n${goal.objective}\n读取项目规则、status.staffing 和 reviewStages，复用已配置成员，不重复 staff、邀请或等待开始。任务和阶段编号须在项目内唯一，建议使用 ${prefix} 前缀；plan 与 stage-register 可传 goalId=${goal.id}，服务也会核对并自动关联当前目标。大脑只负责规划、派发与整体终审，执行员实现、初审端独立初审。阶段有问题时追加关联修复任务并复审，不改旧契约。达到本目标全部验收要求且所有任务通过或明确解决后，实际执行 finish-goal --goal ${goal.id} --summary <验收摘要>，按回执继续；服务会处理下一个已授权目标。队列为空时待命，不调用 finish-project，不因空队列宣称验收完成。无法推进时 closeout outcome=blocked 报告具体原因。` };
   }
   if (p.planning.kind === 'initial') return { kind: 'planning', projectId: p.id, planningId: p.planning.id, role: 'brain', cwd: p.workspace, acceptedTaskIds: [],
     brief: { title: p.title, objective: p.objective }, prompt: `任务：${p.title}\n${p.objective}\n使用 plan 与 stage-register 规划已授权的工作。` };
@@ -49,9 +72,10 @@ function closeout(desktop, identity, input) {
   if(input.outcome==='planned')throw Error('Use stage-register to submit a complete stage plan');
   desktop.store.change(s=>{
     const q=s.projects[p.id];q.planning.state='blocked';q.planning.resolution=value;
+    restoreStandby(q, 'brain', identity.clientId);
     desktop.store.event(s,'planning_resolved',{projectId:p.id,planningId:input.planningId,...value});
   });
   require('./brain-activities.cjs').autoEnd(desktop,identity,'planning:'+input.planningId);
-  desktop.d.tick();return {ok:true,outcome:input.outcome};
+  desktop.d.tick();return {ok:true,outcome:input.outcome,...desktop.settlementStep(identity)};
 }
 module.exports={reconcile,job,closeout};

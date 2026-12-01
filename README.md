@@ -22,7 +22,7 @@ Task Dispatch 是面向游戏与应用开发的任务分派 Skill 和本地协�
 
 | 能力 | 对实际开发有什么帮助 |
 | --- | --- |
-| **不同平台，同一支团队** | Codex、MiMo、Qoder/QoderCN、OpenCode、CodeArts、DSH 的现有会话可以承担不同角色，在同一个项目中交接。 |
+| **不同平台，同一支团队** | Codex、MiMo、Qoder/QoderCN、OpenCode、CodeArts、Antigravity（反重力）、DSH 的现有会话可以承担不同角色，在同一个项目中交接。 |
 | **按能力分工** | 默认“大脑＋初审端＋一名执行员”；支持多个执行员编号、能力标签与职责，任务可定向派给匹配成员。 |
 | **逐项初审，整阶段终审** | 初审端先检查每项实现，大脑再验收完整功能。终审发现问题后追加关联修复任务，保留原任务与修复轮的证据。 |
 | **目标排队，成员复用** | 同一目录沿用项目、团队和会话绑定。新目标经你明确开始后加入队列，当前目标验收完成再继续下一个。 |
@@ -71,7 +71,7 @@ node scripts/install.js codex
 node scripts/install.js codex,mimo,qoder,opencode
 ```
 
-Windows 也可以双击 `install.bat`，输入平台名称；直接回车安装到全部五个安装目标。安装到 Qoder/QoderCN 后重启宿主，让桥接插件加载。
+Windows 也可以双击 `install.bat`，输入平台名称；直接回车安装到全部六个安装目标。安装到 Qoder/QoderCN 后重启宿主，让桥接插件加载。
 
 无需 `npm install`。安装器复制 Skill 并生成指向本仓库客户端的 `runtime-link.json`，不启动服务，也不配置模型或 API Key。**请保留仓库目录；移动后重新运行安装命令。**
 
@@ -135,7 +135,7 @@ node runtime/web-console.cjs
 
 ## 支持平台
 
-Skill 安装目标与运行时接入平台分别如下。大脑、初审端和执行员均可使用下表中的六种运行时平台。
+Skill 安装目标与运行时接入平台分别如下。大脑、初审端和执行员均可使用下表中的七种运行时平台。
 
 | 平台 | 安装或接入方式 | 会话接入说明 |
 | --- | --- | --- |
@@ -143,6 +143,7 @@ Skill 安装目标与运行时接入平台分别如下。大脑、初审端和�
 | MiMo | `node scripts/install.js mimo` | 使用真实会话 ID 与原会话唤醒；[接入说明](docs/mimo-wake-integration.md)。 |
 | Qoder / QoderCN | `node scripts/install.js qoder` / `qodercn` | 安装 Skill 与 App Plugin 桥接，重启宿主后生效；两者 provider 均为 `qoder`；[接入说明](skills/task-dispatch/references/qoder.md)。 |
 | OpenCode 2.x | `node scripts/install.js opencode` | 需 Node.js 22.13+、真实 `ses_...` 会话 ID、可读会话数据库和官方 CLI；[接入说明](skills/task-dispatch/references/opencode.md)。 |
+| Antigravity App（反重力） | `node scripts/install.js antigravity --enable-sidecar` | 安装并启用 Sidecar，可通过管理台邀请连接当前会话并自动唤醒。[接入说明](skills/task-dispatch/references/antigravity.md)。 |
 | CodeArts | 已有独立 Hook bridge 环境 | 使用 `--provider codearts`，不在一键安装目标中；[接入说明](skills/task-dispatch/references/codearts.md)。 |
 | DSH / DeepSeek Harness Desktop | 本机 Remote API | 使用 `--provider dsh`，不在一键安装目标中；[接入说明](skills/task-dispatch/references/dsh.md)。 |
 
@@ -158,12 +159,13 @@ Skill 安装目标与运行时接入平台分别如下。大脑、初审端和�
 | `qoder` | `.qoder/skills/task-dispatch` |
 | `qodercn` | `.qoder-cn/skills/task-dispatch`（兼容别名 `qoder-cn`） |
 | `opencode` | `.config/opencode/skills/task-dispatch` |
+| `antigravity` | `.gemini/config/skills/task-dispatch` |
 
 Qoder/QoderCN 的桥接分别位于 `.qoder/app/dev-extensions/task-dispatch-bridge` 与 `.qoder-cn/app/dev-extensions/task-dispatch-bridge`。
 
 | 入口 | 用途 |
 | --- | --- |
-| `install.bat` | Windows 交互安装；直接回车安装全部五个目标。 |
+| `install.bat` | Windows 交互安装；直接回车安装全部六个目标。 |
 | `dashboard.bat` / `web-console.bat` | 打开统一 Web 控制台。 |
 | `start.bat` | 桌面客户端命令包装，如 `connect`、`resume`、`status`；双击查看常用命令。 |
 | `dashboard.bat --cli` | 原命令行管理菜单。 |

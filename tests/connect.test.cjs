@@ -22,14 +22,41 @@ async function fixture(t, adapter) {
   t.after(()=>service.close());return {...x,service};
 }
 
-for(const provider of ['codex','mimo','qoder','opencode','codearts','dsh']) test(provider+' connect verifies once, uses two requests, commits once and reuses the binding without writes',async t=>{
+test('the Codex reviewer can execute the managed invitation verbatim and park in one connect',async t=>{
+  let workspace, verifies=0;
+  const x=await fixture(t,()=>({
+    resolveTurn:async()=>'fixture-turn',
+    verify:async b=>{verifies++;return {thread:{id:b.threadId,cwd:workspace}};},
+    read:async b=>({thread:{id:b.threadId,cwd:workspace,status:{type:'idle'}}})
+  }));
+  workspace=path.join(x.dir,"小脑's $review");fs.mkdirSync(workspace);
+  const old=input(workspace,{role:'reviewer',workerId:undefined});
+  const first=await request(x.root,old);
+  const invite=require('../runtime/core/rebind-invitations.cjs').create(x.service.store,x.root,{
+    projectId:first.projectId,binding:'reviewer',clientId:old.clientId
+  });
+  const commands=invite.text.split('\n').filter(line=>line.startsWith('node '));
+  assert.equal(commands.length,1);assert.match(commands[0],/ rebind --managed-rebind --provider codex --role reviewer /);
+  const args=process.platform==='win32'?['-NoProfile','-NonInteractive','-Command',commands[0]]:['-c',commands[0]];
+  const sessionId=crypto.randomUUID();
+  const response=await execFile(process.platform==='win32'?'powershell.exe':'sh',args,{
+    cwd:x.dir,env:{...process.env,CODEX_THREAD_ID:sessionId},windowsHide:true
+  });
+  const result=JSON.parse(response.stdout);assert.equal(result.parked,true);assert.equal(result.nextAction,'standby');
+  assert.equal(verifies,2,'one verification for each session');
+  const project=x.service.store.state.projects[first.projectId];
+  assert.equal(project.bindings.reviewer.sessionId,sessionId);assert.equal(project.rebindInvitations[invite.invitationId].status,'completed');
+});
+
+for(const provider of ['codex','mimo','qoder','opencode','codearts','antigravity','dsh']) test(provider+' connect verifies once, uses two requests, commits once and reuses the binding without writes',async t=>{
   let verifies=0;
   const x=await fixture(t,(actual,{workspace})=>({verify:async b=>{assert.equal(actual,provider);verifies++;return {thread:{id:b.threadId,cwd:workspace,status:{type:'active'}},model:'fixture/model'};},read:()=>assert.fail('Connection must use the lean verifier')}));
   const trace=path.join(x.dir,'trace.jsonl'),preload=path.join(x.dir,'trace.cjs');
   fs.writeFileSync(preload,`const fs=require('node:fs');const log=process.env.CONNECT_TRACE;const fetchOriginal=global.fetch;global.fetch=(url,options)=>{fs.appendFileSync(log,JSON.stringify({url:String(url),action:options?.body?JSON.parse(options.body).action:null})+'\\n');return fetchOriginal(url,options);};const rename=fs.renameSync;fs.renameSync=function(a,b){fs.appendFileSync(log,JSON.stringify({write:b})+'\\n');return rename.call(this,a,b);};`);
-  const session=provider==='opencode'?'ses_fixture':provider+'-session';
-  const args=[cli,'connect','--provider',provider,'--role','worker','--session-id',session,'--turn-id','real-fixture-turn','--data',x.root];
-  const env={...process.env,CONNECT_TRACE:trace,NODE_OPTIONS:(process.env.NODE_OPTIONS||'')+' --require "'+preload.replace(/\\/g,'/')+'"'};
+  const session=provider==='antigravity'?crypto.randomUUID():provider==='opencode'?'ses_fixture':provider+'-session';
+  const sessionFlags=provider==='antigravity'?[]:['--session-id',session];
+  const args=[cli,'connect','--provider',provider,'--role','worker',...sessionFlags,'--turn-id','real-fixture-turn','--data',x.root];
+  const env={...process.env,CONNECT_TRACE:trace,...(provider==='antigravity'?{ANTIGRAVITY_CONVERSATION_ID:session}:{}),NODE_OPTIONS:(process.env.NODE_OPTIONS||'')+' --require "'+preload.replace(/\\/g,'/')+'"'};
   const run=async extra=>JSON.parse((await execFile(process.execPath,extra||args,{cwd:x.workspace,env,windowsHide:true})).stdout);
   const first=await run();assert.equal(first.parked,true);assert.equal(first.nextAction,'standby');assert.equal(verifies,1);assert.equal(x.service.store.state.revision,1);
   const events=fs.readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse);

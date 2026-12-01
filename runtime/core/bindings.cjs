@@ -6,6 +6,24 @@ function workerId(value = 'default') {
 function bindingKey(identity) {
   return ['brain','reviewer'].includes(identity.role) ? identity.role : workerId(identity.workerId) === 'default' ? 'worker' : 'worker:' + identity.workerId;
 }
+// Called inside the transaction that releases work. Registering standby never claims the next job.
+function restoreStandby(project, key, clientId) {
+  const binding = project.bindings?.[key];
+  if (!clientId || !binding?.wake || binding.clientId !== clientId || binding.continuationError || project.archivedAt || project.completedAt) return false;
+  const owned = run => run?.claimedBy === clientId && !run.settled;
+  if (Object.values(project.tasks).some(task => task.attempts.some(run => owned(run) && bindingKey(run) === key))) return false;
+  if (key === 'brain') {
+    if (Object.values(project.reviewStages || {}).some(stage => owned(stage.attempt))) return false;
+    const planning = project.planning;
+    if (planning?.state === 'pending' && Object.values(project.brainActivities || {}).some(a =>
+      a.clientId === clientId && !a.settledAt && a.source === 'planning:' + planning.id)) return false;
+  }
+  if (!binding.armed) {
+    binding.armed = true;
+    binding.armedAt = new Date().toISOString();
+  }
+  return true;
+}
 function capabilities(value = []) {
   if (!Array.isArray(value) || value.length > 20) throw Error('Invalid capabilities');
   return [...new Set(value.map(v=>workerId(v)))];
@@ -28,4 +46,4 @@ function matches(project, task) {
   return !!binding && (!project.handovers?.[key] || !!task.scopeRecovery) && (!task.scopeRecovery?.clientId || binding.clientId===task.scopeRecovery.clientId) && supports(binding, task.requiredCapability);
 }
 function supports(binding, capability) { return !capability || capability === 'general' || !!binding?.capabilities?.includes(capability); }
-module.exports = {workerId,bindingKey,capabilities,matches,staffing,supports};
+module.exports = {workerId,bindingKey,restoreStandby,capabilities,matches,staffing,supports};

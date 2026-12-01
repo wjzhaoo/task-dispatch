@@ -48,13 +48,16 @@ test('durable review receipt recovers once without repeating review or accepting
  assert.equal(x.store.state.projects.p.tasks.T.attempts.at(-1).validation.passed,true);
  assert.equal(x.desktop.preflight(x.identity,{taskId:'T',attemptId:x.job.attemptId}).ok,true);
  assert.equal(fs.existsSync(path.join(x.workspace,'tmp')),false);
+ x.store.change(s=>Object.assign(s.projects.p.bindings.reviewer,{armed:false,provider:'codex',sessionId:'fixture-reviewer',wake:{provider:'codex',threadId:'fixture-reviewer',turnId:'fixture-turn'}}));
  failRename(t,x.store.file,n=>n<=4);
  const submitted=x.desktop.submit(x.identity,{taskId:'T',attemptId:x.job.attemptId,result:x.result});
  assert.equal(submitted.ok,false);assert.equal(submitted.receiptPersisted,true);assert.equal(submitted.settlementPending,true);
+ assert.equal(submitted.parked,undefined);assert.equal(x.store.state.projects.p.bindings.reviewer.armed,false);
  assert.equal(x.store.state.projects.p.tasks.T.state,'reviewing');assert.equal(x.desktop.claim(x.identity),null);
  assert.throws(()=>x.desktop.submit(x.identity,{taskId:'T',attemptId:x.job.attemptId,result:{...x.result,summary:'different'}}),/Conflicting durable receipt/);
  x.d.pendingSettlements.get(x.job.attemptId).nextAt=0;x.d.tick();
  assert.equal(x.store.state.projects.p.tasks.T.state,'review_ready');assert.equal(x.store.state.projects.p.tasks.T.attempts.length,count);
+ assert.equal(x.store.state.projects.p.bindings.reviewer.armed,true);
  assert.equal(x.d.pendingSettlements.size,0);x.d.tick();x.d.recover();
  assert.equal(x.store.state.events.filter(e=>e.type==='review_decision').length,1);
  assert.equal(x.store.state.events.filter(e=>e.type==='settlement_recovered').length,1);

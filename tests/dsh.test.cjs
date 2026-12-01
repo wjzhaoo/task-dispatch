@@ -32,8 +32,8 @@ function fixture(t) {
   return {home,session,adapter,calls,setPort:v=>{port=v;},setResult:v=>{result=v;},setFailure:v=>{failure=v;},binding:{threadId:session.sessionId,workspace:home}};
 }
 
-test('all six wake platforms appear in join/rebind for every role; only workers offer wait',()=>{
-  assert.deepEqual(new Set(WAKE_PROVIDERS),new Set(['codex','qoder','opencode','codearts','mimo','dsh']));
+test('all wake platforms appear in join/rebind for every role; only workers offer wait',()=>{
+  assert.deepEqual(new Set(WAKE_PROVIDERS),new Set(['codex','qoder','opencode','codearts','mimo','antigravity','dsh']));
   const base={workspace:process.cwd(),dataRoot:path.resolve('tmp/service'),clientPath:path.resolve('runtime/desktop-client.cjs'),referencePath:path.resolve('skills/task-dispatch/references/connection.md'),invitationId:crypto.randomUUID(),workerId:'default'};
   for(const role of ['brain','reviewer','worker']) {
     for(const provider of WAKE_PROVIDERS) { assert.equal(assertRoleProvider(role,provider),provider);assert.equal(continuationMode(provider),'wake'); }

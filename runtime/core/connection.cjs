@@ -18,12 +18,17 @@ function finish(wake, identity, plan) {
   const step = wake.desktop.nextStep(identity);
   if (step.nextAction === 'claim') {
     const job = wake.desktop.claim(identity, {dispatch:false});
-    if (job) return {...plan,...step,job,nextAction:'work',nextInstruction:'处理返回的正式 job，完成后 submit 和 resume。'};
+    if (job) return {...plan,...step,job,nextAction:'work',nextInstruction:'处理返回的正式 job，按提交回执继续。'};
+  }
+  if (step.nextAction === 'attention' && plan.mode === 'wake' && wake.store.state.projects[identity.projectId].paused) {
+    const standby = wake.park(identity, {dispatch:false});
+    return {...plan,...step,paused:true,parked:standby.parked === true};
   }
   if (step.nextAction !== 'park') return {...plan,...step};
   const standby = wake.park(identity, {dispatch:false});
+  if (standby.parked === false && !standby.job) return {...plan,...standby};
   return {...plan,...step,...standby,nextAction:standby.job ? 'work' : standby.parked ? 'standby' : step.nextAction,
-    nextInstruction:standby.job ? '处理返回的正式 job，完成后 submit 和 resume。' : '已自动待命，结束当前回合；后续由服务唤醒。'};
+    nextInstruction:standby.job ? '处理返回的正式 job，按提交回执继续。' : '已自动待命，结束当前回合；后续由服务唤醒。'};
 }
 
 async function connect(wake, input) {

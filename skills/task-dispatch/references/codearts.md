@@ -4,7 +4,7 @@ CodeArts（`--provider codearts`，兼容 `codeartsdoer`）支持已有 brain、
 
 ## 桥接前提
 
-已有 CodeArts Hook 环境需加载本仓库的 `skills/task-dispatch/codearts-hook.mjs`。当前 Skill 安装器支持 Codex、MiMo、Qoder/QoderCN 和 OpenCode，不自动安装 CodeArts；新环境须先按 CodeArts 的插件配置方式加载 Hook，再重新加载宿主。
+已有 CodeArts Hook 环境需加载本仓库的 `skills/task-dispatch/codearts-hook.mjs`。当前 Skill 安装器支持 Codex、MiMo、Qoder/QoderCN、OpenCode 和 Antigravity，不自动安装 CodeArts；新环境须先按 CodeArts 的插件配置方式加载 Hook，再重新加载宿主。
 
 Hook 通过宿主已认证的 SDK 访问会话，并建立随机 Bearer token 保护的本机 HTTP bridge。描述文件位于 `~/.codeartsdoer/task-dispatch/`：`bridge.json` 记录项目端点，`<sha256(sessionId)>.json` 记录具体会话。适配器每次请求重新读取端口和凭据，优先使用具体会话文件。凭据内容不得粘贴、记录到日志或提交仓库。
 

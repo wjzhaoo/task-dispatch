@@ -14,7 +14,7 @@
 
 `start.bat` 是桌面客户端入口；`dashboard.bat` 打开统一 Web 控制台。Skill 安装器生成 `runtime-link.json` 指向本仓库客户端，不复制或启动服务。仓库移动后需重新安装更新链接。
 
-各角色通过 `runtime/desktop-client.cjs connect --provider <真实平台>` 接入。brain/reviewer 使用 Codex、MiMo、Qoder、OpenCode、CodeArts 或 DSH，均通过 wake 续接；只有 worker 可使用非 wake 平台并持续 wait。角色必须明确自身平台，遵守真实会话身份要求，不复用其他角色凭据。接入细节见[连接发现](../skills/task-dispatch/references/connection.md)、[桌面会话](../skills/task-dispatch/references/desktop.md)和[多执行员](../skills/task-dispatch/references/workers.md)。
+各角色通过 `runtime/desktop-client.cjs connect --provider <真实平台>` 接入。brain/reviewer 使用 Codex、MiMo、Qoder、OpenCode、CodeArts、Antigravity 或 DSH，均通过 wake 续接；只有 worker 可使用非 wake 平台并持续 wait。角色必须明确自身平台，遵守真实会话身份要求，不复用其他角色凭据。接入细节见[连接发现](../skills/task-dispatch/references/connection.md)、[桌面会话](../skills/task-dispatch/references/desktop.md)和[多执行员](../skills/task-dispatch/references/workers.md)。
 
 连接阶段由大脑登记 staffing、展示邀请并核对角色就绪，不派发任务。计划中的 worker 和必需的 reviewer 就绪，且用户已给出开始指令后，大脑调用：
 
@@ -49,9 +49,11 @@ blocked、uncertain、越界、额度不足或审核端离线会通知大脑。�
 
 pause 只停止后续派发，不会终止外部会话。停止服务也不等于宿主任务已结束。确认服务退出后才处理遗留锁，不能绕过仍存活的进程。
 
+Web 点击「继续」时，如果已有 Codex 会话领取了工作，服务会等待该会话空闲，再提醒它核对原工作编号并从断点接续。执行、初审和终审沿用原 attempt，规划沿用原 planningId。原会话已自行续领时，待发提醒自动撤销。
+
 ## 唤醒、管理与统计
 
-唤醒端通过 claim、submit 或 stage-submit、park 往复；park 返回 job 时立即继续，返回 parked:true 时结束当前回合等待通知。无唤醒端使用 wait；空队列不是项目完成。详细协议和平台差异见[桌面接入](../skills/task-dispatch/references/desktop.md)。
+执行端与初审端通过 claim 领取工作，服务在提交结算时为原会话登记待命。回执返回 parked:true 时可以结束回合，返回 nextAction:claim 时继续领取。阶段登记和目标收尾也按回执继续。无唤醒端使用 wait；空队列不是项目完成。详细协议和平台差异见[桌面接入](../skills/task-dispatch/references/desktop.md)。
 
 服务记录发送状态和目标会话身份；发送结果不确定时不能盲目重发，已领取尝试也不能换端重复执行。自动唤醒、交接和确认停止的恢复保留原有所有权检查。管理台展示阶段、轮次、待解决问题、各成员初审状态与最终结论。
 

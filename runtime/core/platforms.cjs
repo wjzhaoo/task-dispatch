@@ -8,7 +8,7 @@ const ALIASES = Object.freeze({
   'qoder-cn': 'qoder',
   'open-code': 'opencode'
 });
-const WAKE_PROVIDERS = Object.freeze(['codex', 'mimo', 'qoder', 'codearts', 'opencode', 'dsh']);
+const WAKE_PROVIDERS = Object.freeze(['codex', 'mimo', 'qoder', 'codearts', 'opencode', 'antigravity', 'dsh']);
 const ROLE_PROVIDERS = Object.freeze({ brain: WAKE_PROVIDERS, reviewer: WAKE_PROVIDERS });
 const PROVIDER_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 

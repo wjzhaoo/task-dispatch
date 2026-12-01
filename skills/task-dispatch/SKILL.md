@@ -7,15 +7,17 @@ description: 为游戏和应用开发实施强模型设计与审核、经济模�
 
 # Task Dispatch
 
+收到完整的首次接入或改绑邀请时，直接执行其中的接入命令。Web 邀请提供完整的 `node … connect` 或 `node … rebind` 命令。沿用接收会话已确认的平台，缺少身份信息时按该平台提示补齐。服务一次完成身份核验、绑定与续接。按回执处理：收到 job 就处理，`handoverPending:true` 就用本端凭据 resume 等待安全交接，`nextAction:standby` 且 `parked:true` 就结束当前回合。接入参考文档用于排查缺项或失败。
+
 不支持 wake 的执行端接入后、提交后和 `idle:true` 时必须实际执行 `resume --seconds 60`，使用回执 `nextCommand`；不等待用户再次提醒。等待开始、空队列和项目暂停都继续有界等待，工具超时至少 90 秒，已有进程会话就续等同一进程。只有明确返回 `parked:true` 的 wake 端可以结束回合等唤醒；wait 端须等 `completed:true`、用户明确停止或真实权限/连接错误才退出等待并说明原因。
 
 ## 目标授权与启动
 
 Web 创建目标返回 `peerSetupManagedBy: web`、`goals`、`activeGoalId` 与 `brief`。默认“大脑＋初审端＋一名执行员”，各端可同时 connect，大脑复用配置及绑定，不重复 staff、邀请或派生。创建和成员接入均不代表开始授权。全员就绪后，等待用户在 Web 点击「开始」并确认才投递 planning；已明确加入队列的目标轮到时执行，无需重复授权。同目录持续新增目标，逐个完成，活动期间不修改团队。用户已明确指定接收端平台时沿用，不重复询问。详见 [服务发现与接入](references/connection.md)。
 
-目标项目按 planning.goalId/brief 处理当前目标，任务与阶段自动关联当前 goalId，编号在项目内唯一。完成当前目标全部验收并通过阶段终审与结算后，实际执行 `finish-goal --goal <goalId> --summary <验收摘要>`，随后 `resume`；服务处理下个已授权目标，队列为空则待命。阻塞时保留当前目标并报告具体原因；不得用 finish-project 跳过目标。已有单目标契约和历史不改写，换会话仍显式改绑。
+目标项目按 planning.goalId/brief 处理当前目标，任务与阶段自动关联当前 goalId，编号在项目内唯一。完成当前目标全部验收并通过阶段终审与结算后，实际执行 `finish-goal --goal <goalId> --summary <验收摘要>`。回执要求 `claim` 时领取下个已授权目标，返回 `parked:true` 时结束当前回合等待通知。阻塞时保留当前目标并报告具体原因；不得用 finish-project 跳过目标。已有单目标契约和历史不改写，换会话仍显式改绑。
 
-非 Web 目标项目采用两阶段启动：连接阶段只登记 staffing、生成邀请、核对各端，不得 plan。计划内 worker 与小脑就绪后，等待用户在大脑会话明确发出开始指令，再执行 start-work --confirmed，成功后才 plan。connect 成功配置唤醒后自动 park，返回 parked:true 即待命，其他角色无需用户再次确认；大脑派单后同样实际 resume；无唤醒端接入后实际 wait --seconds 60 保持可领取，宿主工具超时至少 90 秒，不把空队列当完成。小脑必须就绪，不支持跳过初审。后续已授权任务、审核、返修与唤醒自动继续，不逐单要求人工确认。已结束项目重新打开后重新等待开始；服务重启或普通重连不重置已启动项目。服务只能校验大脑提交的明确确认，不能独立识别聊天中是否为真人发令，大脑不得自行代替用户确认。
+非 Web 目标项目采用两阶段启动：连接阶段只登记 staffing、生成邀请、核对各端，不得 plan。计划内 worker 与小脑就绪后，等待用户在大脑会话明确发出开始指令，再执行 start-work --confirmed，成功后才 plan。connect 成功配置唤醒后自动 park，返回 parked:true 即待命，其他角色无需用户再次确认；大脑登记阶段后按回执继续；无唤醒端接入后实际 wait --seconds 60 保持可领取，宿主工具超时至少 90 秒，不把空队列当完成。小脑必须就绪，不支持跳过初审。后续已授权任务、审核、返修与唤醒自动继续，不逐单要求人工确认。已结束项目重新打开后重新等待开始；服务重启或普通重连不重置已启动项目。服务只能校验大脑提交的明确确认，不能独立识别聊天中是否为真人发令，大脑不得自行代替用户确认。
 
 ```powershell
 node "<客户端脚本>" start-work --confirmed --credential "<大脑凭据>" --data "<服务目录>"
@@ -89,17 +91,19 @@ worker 的 blocked 回执和一切 blocked/uncertain 结算都会由服务登记
 
 ### 可选本地 runtime
 
-用户要求派发、新增执行端、断绑或换绑时，读取 [多执行员接入](references/workers.md)。Web 目标沿用页面的开始授权及团队；其他项目先完成各端接入，用户在大脑会话说一次开始，由大脑核对就绪后 start-work，再派单；支持 wake 的平台实际 connect/resume，无唤醒平台任务提交后实际 wait，不能仅回复等待就结束。其他连接阶段按 [服务发现与接入](references/connection.md) 派生一个独立小脑 reviewer：所有阶段成员先逐项初审，全部通过后大脑对整合成果集中终审；未连接 reviewer 则阶段阻塞，不降级逐项大脑审核。已领取初审不以 heartbeat 续约，也不因暂态读取失败自动改派；确定停止时 reviewer 自己 detach，崩溃时由 brain 明确执行 `detach --role reviewer`。该操作撤销旧 reviewer 绑定并等待新 reviewer 恢复初审，绝不能根据超时擅自执行。派生需要宿主支持和已有用户授权，不得假装已连接。非 Web 管理项目的 brain connect 后先评估本阶段所需模型类型、数量、职责及并发条件，复用现有合适 worker，再以 staff --file 登记并展示逐编号邀请；模型不会自行创建或假装关联另一个窗口。按任务的强模型等约束填写 workerId/requiredCapability，未匹配时明确等待接入。
+没有完整邀请而需要派发、新增执行端、断绑或换绑时，读取 [多执行员接入](references/workers.md)。Web 目标沿用页面的开始授权及团队；其他项目先完成各端接入，用户在大脑会话说一次开始，由大脑核对就绪后 start-work，再派单；支持 wake 的平台实际 connect/resume，无唤醒平台任务提交后实际 wait，不能仅回复等待就结束。其他连接阶段按 [服务发现与接入](references/connection.md) 派生一个独立小脑 reviewer：所有阶段成员先逐项初审，全部通过后大脑对整合成果集中终审；未连接 reviewer 则阶段阻塞，不降级逐项大脑审核。已领取初审不以 heartbeat 续约，也不因暂态读取失败自动改派；确定停止时 reviewer 自己 detach，崩溃时由 brain 明确执行 `detach --role reviewer`。该操作撤销旧 reviewer 绑定并等待新 reviewer 恢复初审，绝不能根据超时擅自执行。派生需要宿主支持和已有用户授权，不得假装已连接。非 Web 管理项目的 brain connect 后先评估本阶段所需模型类型、数量、职责及并发条件，复用现有合适 worker，再以 staff --file 登记并展示逐编号邀请；模型不会自行创建或假装关联另一个窗口。按任务的强模型等约束填写 workerId/requiredCapability，未匹配时明确等待接入。
 
-收到完整首次接入或改绑邀请时，直接执行其中的 connect/rebind，缺项或故障时再参阅接入文档。没有完整邀请且用户要求通过服务协作、派发任务或继续开发时，先读取 [服务发现与接入](references/connection.md)，默认当前会话为 brain、当前工作目录为项目，调用 connect 自动启动服务并创建或复用绑定，不要求用户提供可自动确定的目录或凭据。用户已指定 worker 身份时保留 worker，不切换角色。只规划时不接入、不提交。用户明确要求继续派发或开发时使用 connect --continue 重新打开已结束的同目录项目，不另造同目录项目。接入服务后以服务状态为唯一任务进度来源，本地计划只记录设计和说明，不能据聊天记录自行判定任务已通过。
+没有完整邀请且用户要求通过服务协作、派发任务或继续开发时，先读取 [服务发现与接入](references/connection.md)，默认当前会话为 brain、当前工作目录为项目，调用 connect 自动启动服务并创建或复用绑定，不要求用户提供可自动确定的目录或凭据。用户已指定 worker 身份时保留 worker，不切换角色。只规划时不接入、不提交。用户明确要求继续派发或开发时使用 connect --continue 重新打开已结束的同目录项目，不另造同目录项目。接入服务后以服务状态为唯一任务进度来源，本地计划只记录设计和说明，不能据聊天记录自行判定任务已通过。
 
-用户要求“当前窗口接入”“你是审核员/执行员”“阻塞等待另一端”时，先读取 [桌面会话接入](references/desktop.md)，使用 desktop-client 的 connect/resume/plan/submit 流程。该模式不需要配置平台 App Server，等待由本地脚本承担；遵守宿主的工具执行时长和进程续等规则，不宣称已经验证所有 Desktop 的无限等待。
+没有完整邀请而用户要求“当前窗口接入”“你是审核员/执行员”“阻塞等待另一端”时，先读取 [桌面会话接入](references/desktop.md)，使用 desktop-client 的 connect/resume/plan/submit 流程。该模式不需要配置平台 App Server，等待由本地脚本承担；遵守宿主的工具执行时长和进程续等规则，不宣称已经验证所有 Desktop 的无限等待。
 
 Qoder/QoderCN 属于原会话唤醒平台：先 `node scripts/install.js qoder`（或 `qodercn`）安装技能、首次握手 Hook 与常驻 App Plugin 直接唤醒桥接，并重启 Qoder 一次。connect/rebind 必须显式传 `--provider qoder`；首次连接优先传邀请自带的 `--invitation-id`，也可传宿主真实 `--session-id`。成功返回 `parked:true` 即长期待命，不依赖 Stop Hook 轮询或监听租约；若返回 job 则立即处理。Qoder 不能静默降级为 wait。细节见 [Qoder 原会话接入](references/qoder.md)。
 
 CodeArts 支持已有 Hook 环境中的大脑、小脑和执行员原会话唤醒，使用独立 `codearts` 适配器，不能改传 `opencode`；接入时读取 [CodeArts 原会话接入](references/codearts.md)。
 
 DSH 支持大脑、小脑和执行员原会话唤醒，使用 `dsh` 适配器和本机 Remote API；接入时读取 [DSH 原会话接入](references/dsh.md)。
+
+Antigravity App（反重力）支持三个角色的原会话唤醒。显式选择 `--provider antigravity` 后读取宿主注入的当前会话 ID。安装与启用 Sidecar 的步骤见 [Antigravity 原会话接入](references/antigravity.md)。
 
 OpenCode 2.x 支持 brain、reviewer 和 worker 原会话唤醒。接收端确认平台后，使用真实 `ses_...` 会话 ID；需要 Node.js 22.13+、可读会话数据库和官方 CLI。安装及接入时读取 [OpenCode 原会话接入](references/opencode.md)。
 
@@ -116,6 +120,6 @@ OpenCode 2.x 支持 brain、reviewer 和 worker 原会话唤醒。接收端确�
 
 ### 客户端自动选择续接方式
 
-当前客户端 connect/rebind 要求接收端显式传 `--provider <真实平台>`。每个接收端复用用户已明确指定的平台或本端凭据记录的平台，不重复询问；仅缺少平台信息时才询问用户；不得根据模型、目录、环境变量或邀请来源猜测。用户未选择时停止连接，CLI 也会硬阻断缺失或 `auto` provider。brain/reviewer 可使用 codex、mimo、qoder、opencode、codearts、dsh；只有 worker 可用非 wake 的合法 provider。codex、mimo、opencode、codearts、dsh 走 wake 并要求真实 session；qoder 首次连接可用当前邀请的一次性 ID 核实真实 session；其他 worker provider 快速进入 wait。brain connect 返回 `setup-peers` 时必须展示 reviewer 邀请；完成 staff 后逐条展示 worker 邀请，不能只回复等待。connect 完成配置，后续 resume 直接复用绑定。具体见 references/desktop.md。
+当前客户端 connect/rebind 要求接收端显式传 `--provider <真实平台>`。每个接收端复用用户已明确指定的平台或本端凭据记录的平台，不重复询问；仅缺少平台信息时才询问用户；不得根据模型、目录、环境变量或邀请来源猜测。用户未选择时停止连接，CLI 也会硬阻断缺失或 `auto` provider。brain/reviewer 可使用 codex、mimo、qoder、opencode、codearts、antigravity、dsh；只有 worker 可用非 wake 的合法 provider。codex、mimo、opencode、codearts、antigravity、dsh 走 wake 并要求真实 session；qoder 首次连接可用当前邀请的一次性 ID 核实真实 session；其他 worker provider 快速进入 wait。brain connect 返回 `setup-peers` 时必须展示 reviewer 邀请；完成 staff 后逐条展示 worker 邀请，不能只回复等待。connect 完成配置，后续 resume 直接复用绑定。具体见 references/desktop.md。
 
-brain 正常换绑使用 `rebind --role brain`。旧 brain 已永久不可用时，只有用户明确确认旧会话及后台任务均停止后，才可追加 `--recover --confirmed-stopped`；禁止模型自行确认。确认式恢复撤销旧凭据、替换遗留 pending handover，并把未结算 brain attempt 原样转交新 brain。worker/reviewer 不支持该参数，继续使用保守交接。
+brain 正常换绑使用 `rebind --role brain`。旧 brain 已永久不可用时，只有用户明确确认旧会话及后台任务均停止后，才可追加 `--recover --confirmed-stopped`；禁止模型自行确认。确认式恢复撤销旧凭据、替换遗留 pending handover，并把未结算 brain attempt 原样转交新 brain。worker/reviewer 的常规改绑等待安全交接。只有管理台已经记录旧会话停止确认、并在本次邀请中签发恢复参数时，才按该邀请接管原任务。

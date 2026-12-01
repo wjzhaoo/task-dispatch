@@ -30,6 +30,33 @@ test('reset audit rounds do not mark reset tasks as awaiting old brain review',a
  const {buildBoard}=await modulePromise,b=buildBoard({tasks:[task('A')],reviewStages:{rounds:[round('r1','old',['A'],{state:'reset'})]}});
  assert.equal(b.stages.length,0);assert.equal(b.reviews.get('A').key,'draft');assert.equal(b.counts.brain,0);
 });
+
+test('the board links claimed work to the exact member and keeps queued or merely online members distinct',async()=>{
+ const {buildBoard,matchesTask,taskStatus,endpointName,statusTone}=await modulePromise;
+ const worker={role:'worker',binding:'worker:editor',workerId:'editor',provider:'mimo',active:[{taskId:'A',claimed:true}]};
+ const reviewer={role:'reviewer',binding:'reviewer',provider:'codex',active:[{taskId:'B',claimed:false}]};
+ const idle={role:'worker',binding:'worker:idle',armed:true,communication:'recent',observation:{status:'busy'},active:[]};
+ const p={connections:[idle,reviewer,worker],tasks:[task('A',[],{state:'running'}),task('B',[],{state:'reviewing'}),task('C')]};
+ const b=buildBoard(p);
+ assert.deepEqual(b.work.map(w=>[w.connection.binding,w.label,w.claimed]),[['worker:editor','执行中',true],['reviewer','待领取',false]]);
+ assert.equal(endpointName(worker),'MIMO · 执行员 editor');
+ assert.equal(taskStatus(p.tasks[1],b.workByTask.get('B')).text,'待小脑领取');
+ assert.deepEqual(b.tasks.filter(t=>matchesTask(t,b,{filter:'inflight'})).map(t=>t.id),['A','B']);
+ assert.equal(new Set(['ready','running','review_ready','reviewing','accepted','resolved','blocked','uncertain'].map(statusTone)).size,8);
+ reviewer.active[0].claimed=true; worker.active=[]; p.tasks[0].state='review_ready';
+ const next=buildBoard(p); assert.equal(next.work.length,1);assert.equal(next.workByTask.get('B').label,'初审中');assert.ok(!next.inFlight.has('A'));
+});
+
+test('stage work covers the current round and brain activities belong to the current client',async()=>{
+ const {buildBoard}=await modulePromise;
+ const p={tasks:[task('A',[],{stageId:'s',stageHeld:true}),task('B',[],{stageId:'s',stageHeld:true}),task('C')],
+  reviewStages:{rounds:[round('r','s',['A','B'],{state:'reviewing',attempt:{id:'batch'}})]},
+  connections:[{role:'brain',binding:'brain',clientId:'current',active:[{taskId:'阶段 s / r',attemptId:'batch',claimed:true}]}],
+  usage:{activityGroups:[{kind:'planning',clientId:'former'},{kind:'other',clientId:'current',endedAt:'done'},{kind:'planning'}]}};
+ const b=buildBoard(p);assert.deepEqual(b.work.map(w=>[w.label,w.stageId,w.taskIds]),[['终审中','s',['A','B']]]);
+ p.connections[0].active=[];p.usage.activityGroups.push({kind:'planning',clientId:'current'});
+ assert.deepEqual(buildBoard(p).work.map(w=>w.label),['规划中']);
+});
 test('stage and brain filters include originals awaiting repair, but exclude drafts and completed stages',async()=>{
  const {buildBoard,matchesTask}=await modulePromise,b=buildBoard({tasks:[task('A',[],{stageId:'s'}),task('B'),task('C',[],{stageId:'done',state:'accepted'})],reviewStages:{rounds:[round('r1','s',['A'],{state:'completed',verdict:'needs_fix'}),round('r2','done',['C'],{state:'completed',verdict:'pass'})]}});
  assert.equal(b.reviews.get('A').key,'repair');assert.deepEqual(b.tasks.filter(t=>matchesTask(t,b,{filter:'brain'})).map(t=>t.id),['A']);assert.equal(matchesTask(b.tasks[0],b,{stage:'done'}),false);

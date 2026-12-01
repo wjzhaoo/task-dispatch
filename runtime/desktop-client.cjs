@@ -13,6 +13,10 @@ const {buildInvitation,providerChoices}=require('./core/invitations.cjs');
 function createInvitation(role,workspace,root,extra={}) {
   return buildInvitation({role,workspace,dataRoot:root,clientPath:__filename,referencePath:path.resolve(__dirname,'../skills/task-dispatch/references/connection.md'),...extra});
 }
+function handoverStep(file, root) {
+  const nextCommand = waitPolicy.command(__filename, path.resolve(file), root);
+  return { nextAction:'resume', nextCommand, nextInstruction:'执行以下命令等待旧端结算。交接完成后按回执继续。\n' + nextCommand };
+}
 async function call(root, credential, body, signal) {
   const endpoint = read(path.join(root, 'endpoint.json'));
   const response = await fetch(`http://127.0.0.1:${endpoint.port}/desktop`, {
@@ -47,7 +51,7 @@ async function main() {
 正常使用不需要 --workspace；客户端从当前会话真实工作目录登记项目。所有命令可追加 --data "服务数据目录" 作为显式目录覆盖；新项目默认使用工作区内的独立服务目录，凭据记录当前服务目录。
 删除项目服务目录前必须先停止该项目服务。不支持旧数据迁移。
 connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真实 session；Codex 仅在 --provider codex 后可读取 CODEX_THREAD_ID，Qoder 首次连接可传邀请的一次性 --invitation-id。discover-session 是显式 provider 的只读诊断；Qoder connect 可用同一握手记录完成首次绑定。
-平台 Skill 安装支持 codex、mimo、qoder、qodercn、opencode。OpenCode 2.x 需 Node.js 22.13+ 和真实 ses_ 会话 ID。`);
+平台 Skill 安装支持 codex、mimo、qoder、qodercn、opencode、antigravity。Antigravity 使用当前 ANTIGRAVITY_CONVERSATION_ID 和已启用的 task-dispatch Sidecar。OpenCode 2.x 需 Node.js 22.13+ 和真实 ses_ 会话 ID。`);
     return;
   }
   if (['attach','wake-bind','wake-disable','configure-repair','reconcile-review','handover-wait'].includes(command)) throw Error(command + ' is removed; use connect, rebind, resume and the stage workflow');
@@ -72,7 +76,11 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   if(connecting&&(!rawConnectProvider||rawConnectProvider==='auto'))throw Error(`connect/rebind requires explicit --provider <actual host>. Reuse the platform already explicitly selected; ask only if it is missing. Allowed for ${role}: ${providerChoices(role).join(', ')}`);
   const requestedConnectProvider=connecting?platform.assertRoleProvider(role,rawConnectProvider):undefined;
   const logicalWait=connecting&&role==='worker'&&requestedConnectProvider&&platform.continuationMode(requestedConnectProvider)==='wait';
-  let sessionId = connecting ? option('--session-id',requestedConnectProvider==='codex'?(process.env.CODEX_THREAD_ID||undefined):undefined) : undefined;
+  const hostSession = requestedConnectProvider === 'antigravity' ? process.env.ANTIGRAVITY_CONVERSATION_ID
+    : requestedConnectProvider === 'codex' ? process.env.CODEX_THREAD_ID : undefined;
+  let sessionId = connecting ? option('--session-id', hostSession || undefined) : undefined;
+  if (requestedConnectProvider === 'antigravity' && hostSession && sessionId !== hostSession) throw Error('Antigravity --session-id differs from the current conversation');
+  if (requestedConnectProvider === 'antigravity' && !require('./adapters/antigravity-sidecar.cjs').uuid.test(sessionId)) throw Error('Antigravity requires ANTIGRAVITY_CONVERSATION_ID or a real --session-id UUID');
   let qoderDescriptorPath;
   const connectInvitationId = connecting ? option('--invitation-id',logicalWait&&!rebinding?savedCredential?.invitationId:undefined) : undefined;
   // [AI-added] 2026-09-16 16:00
@@ -171,19 +179,21 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
       ...(managedRebind?{managedRebind:true,rebindInvitationId:connectInvitationId}:{}),
       ...(option('--join-invitation')?{joinInvitationId:option('--join-invitation')}:{}),
       ...(rebinding && currentBinding && currentBinding.clientId!==credential.clientId ? {replaceClientId:currentBinding.clientId}:{}) });
-    if (sessionId) credential.sessionId = sessionId;
-    credential = {...credential,projectId:registered.projectId}; writeChanged(file, credential);
+    if (credential.projectId !== registered.projectId) {
+      credential = {...credential, projectId:registered.projectId};
+      writeChanged(file, credential);
+    }
     writeChanged(path.join(root, 'connections', credential.clientId + '.json'), {
       version: 1, client: path.resolve(__filename), data: root, workspace, role,
       workerId:credential.workerId, projectId: credential.projectId, credential: path.resolve(file)
     });
     if (connecting) {
-      if(registered.handoverPending){console.log(JSON.stringify({attached:false,credential:path.resolve(file),...registered,nextAction:'resume',nextInstruction:'执行 resume --credential "'+path.resolve(file)+'" 等待安全交接，完成后自动续接；不重复 connect 或执行旧任务。'}));return;}
+      if(registered.handoverPending){console.log(JSON.stringify({attached:false,credential:path.resolve(file),...registered,...handoverStep(file, root)}));return;}
       const status = connected, workers = status.staffing?.workers || [];
       const continuation = {mode:status.mode,provider:status.provider,nextAction:status.nextAction,nextInstruction:status.nextInstruction,...(status.error?{error:status.error}:{})};
       // [AI-added] 2026-09-16 18:11
       const connectedWorkers=new Map((status.workers||[]).map(w=>[w.workerId,w]));
-      const workerInvites=status.peerSetupManagedBy==='web'?[]:workers.filter(w=>!connectedWorkers.has(w.workerId)).map(w=>({...w,...createInvitation('worker',workspace,root,{workerId:w.workerId,capability:w.capability})}));
+      const workerInvites=role!=='brain'||status.peerSetupManagedBy==='web'?[]:workers.filter(w=>!connectedWorkers.has(w.workerId)).map(w=>({...w,...createInvitation('worker',workspace,root,{workerId:w.workerId,capability:w.capability})}));
       const workerConnectRequired=!status.staffing||workers.length===0||workers.some(w=>!connectedWorkers.has(w.workerId));
       const peerSetupRequired=role==='brain'&&status.peerSetupManagedBy!=='web'&&(!status.reviewerOnline||workerConnectRequired);
       const effectiveContinuation=peerSetupRequired&&continuation.nextAction==='standby'?{
@@ -208,7 +218,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     do {
       result = await call(root,credential,{action:'resume',provider:option('--provider'),turnId:option('--turn-id'),model:option('--model'),noWake:args.includes('--no-wake'),handoverTimeoutMs:Math.min(20000,Math.max(0,deadline-Date.now()))},AbortSignal.timeout(60000));
     } while(result.handoverPending && Date.now()<deadline);
-    if(result.nextAction!=='wait') {console.log(JSON.stringify({...result,...(result.attached?{credential:path.resolve(file)}:{})}));return;}
+    if(result.nextAction!=='wait') {console.log(JSON.stringify({...result,...(result.attached?{credential:path.resolve(file)}:{}),...(result.handoverPending?handoverStep(file, root):{})}));return;}
     command='wait';
   }
   if(command==='scope-ack'){console.log(JSON.stringify(await call(root,credential,{action:'scope-ack',taskId:option('--task'),alertId:option('--alert-id')})));return;}

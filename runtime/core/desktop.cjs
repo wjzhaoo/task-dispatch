@@ -171,23 +171,28 @@ class Desktop {
     const p = this.store.state.projects[identity.projectId];
     if (p.paused || p.completedAt || require('./startup.cjs').waiting(p)) return null;
     const hasAttention=identity.role==='brain'&&(require('./scope-recovery.cjs').job(p)||require('./brain-attention.cjs').job(p));
-    const batchJob=hasAttention?null:require('./stage-review.cjs').claim(this,identity);if(batchJob)return batchJob;
+    const resumed = job => require('./resume-wake.cjs').received(this.store, identity, job);
+    const batchJob=hasAttention?null:require('./stage-review.cjs').claim(this,identity);if(batchJob)return resumed(batchJob);
     for (const t of Object.values(p.tasks)) {
       const r = t.attempts.at(-1);
       if (!r || r.settled || !r.delivery || r.role !== identity.role || !['running','reviewing'].includes(t.state)) continue;
       if (bindingKey(r) !== bindingKey(identity)) continue;
       if(r.scopeRecovery?.clientId && r.scopeRecovery.clientId!==identity.clientId)continue;
       if (r.claimedBy && r.claimedBy !== identity.clientId) throw Error('Attempt belongs to another client');
-      if (!r.claimedBy) this.store.change(s => { const a=s.projects[p.id].tasks[t.id].attempts.at(-1);a.claimedBy = identity.clientId;a.claimedAt = new Date().toISOString(); });
-      if (p.bindings?.[bindingKey(identity)]?.armed) this.store.change(s => { const b=s.projects[p.id].bindings[bindingKey(identity)];b.armed=false;delete b.armedAt; });
-      const wakeHint = p.bindings?.[bindingKey(identity)]?.wake ? '\n\n此会话已启用自动唤醒：上文中提交后 wait 的要求改为调用 park。park 返回 job 就继续处理；返回 parked:true 就结束当前回合，不调用 wait 或轮询状态。' : '';
-      return { projectId: p.id, goalId: t.goalId, taskId: t.id, attemptId: r.id, role: r.role, workerId: r.workerId, artifactId: r.artifactId, cwd: r.delivery.cwd, prompt: r.delivery.prompt + wakeHint };
+      const key = bindingKey(identity);
+      if (!r.claimedBy || p.bindings[key].armed) this.store.change(s => {
+        const q = s.projects[p.id], run = q.tasks[t.id].attempts.at(-1);
+        if (!run.claimedBy) { run.claimedBy = identity.clientId; run.claimedAt = new Date().toISOString(); }
+        if (q.bindings[key].armed) { q.bindings[key].armed = false; delete q.bindings[key].armedAt; }
+      });
+      const wakeHint = p.bindings[key].wake ? '\n\n此会话已启用自动唤醒。提交后按回执继续。parked:true 表示已登记待命，可以结束本回合。如果回执要求 park，实际调用并处理返回的 job。' : '';
+      return resumed({ projectId: p.id, goalId: t.goalId, taskId: t.id, attemptId: r.id, role: r.role, workerId: r.workerId, artifactId: r.artifactId, cwd: r.delivery.cwd, prompt: r.delivery.prompt + wakeHint });
     }
     if(identity.role==='brain'){
       const current=this.store.state.projects[p.id];
       // [AI-added] 2026-09-14 22:53
       const withParkHint=job=>current.bindings?.brain?.wake
-        ? {...job,prompt:job.prompt+'\n\n自动唤醒后续步骤：实际调用终端工具执行本待办要求的 '+(job.kind==='planning'?(current.goals?'stage-register（提交完整计划）、finish-goal（完成当前目标）或 closeout（记录具体阻塞）':'stage-register（提交完整计划）或 closeout（记录具体阻塞）'):job.kind==='task_attention'?'实际解决阻塞后 attention-ack；确需用户决定时 attention-ack --wait-reason <具体等待事项>':'scope-ack')+'，成功后必须使用本会话已有客户端、credential 和 data 路径实际执行 park。不得只展示命令。park 返回 job 时继续处理；返回 parked:true 时结束当前回合，不调用 wait 或轮询。返回 completed:true 时结束回合。若操作失败或缺少权限，说明具体阻塞，不声称已挂起。'}
+        ? {...job,prompt:job.prompt+'\n\n自动唤醒后续步骤：实际调用终端工具执行本待办要求的 '+(job.kind==='planning'?(current.goals?'stage-register（提交完整计划）、finish-goal（完成当前目标）或 closeout（记录具体阻塞）':'stage-register（提交完整计划）或 closeout（记录具体阻塞）'):job.kind==='task_attention'?'实际解决阻塞后 attention-ack；确需用户决定时 attention-ack --wait-reason <具体等待事项>':'scope-ack')+'。按提交回执继续：nextAction:claim 时领取待办，parked:true 时结束本回合。回执未给出下一步或要求 park 时，用本端已有凭据实际执行 park，处理返回的 job。操作失败时报告具体原因。'}
         : job;
       const scope=require('./scope-recovery.cjs').job(current);
       // [AI-added] 2026-09-14 22:53
@@ -202,7 +207,7 @@ class Desktop {
         require('./brain-activities.cjs').autoStart(this,identity,'planning','planning:'+planning.planningId);
         if(current.bindings.brain.armed)this.store.change(s=>{const b=s.projects[p.id].bindings.brain;b.armed=false;delete b.armedAt;});
         // [AI-added] 2026-09-14 22:53
-        return withParkHint(planning);
+        return resumed(withParkHint(planning));
       }
     }
     return null;
@@ -243,6 +248,17 @@ class Desktop {
     return this.completion(identity);
   }
   finishGoal(identity, input) { return require('./goals.cjs').finish(this, identity, input); }
+  settlementStep(identity, task) {
+    const step = this.nextStep(identity, task);
+    const p = this.store.state.projects[identity.projectId], binding = p.bindings?.[bindingKey(identity)];
+    if (binding?.clientId !== identity.clientId || !binding.wake || !binding.armed || binding.continuationError || this.d.pendingSettlements.size) return step;
+    if (step.nextAction === 'attention') return { ...step, parked: true, nextInstruction: step.nextInstruction + ' 本会话已登记待命。' };
+    if (step.nextAction === 'park' && identity.role === 'brain' && (require('./scope-recovery.cjs').job(p) || require('./brain-attention.cjs').job(p) || require('./stage-review.cjs').job(p))) {
+      return {nextAction:'claim',nextInstruction:'仍有大脑待办，实际调用 claim 继续处理。'};
+    }
+    if (step.nextAction === 'park') return { nextAction: 'standby', parked: true, nextInstruction: '本会话已登记待命，可以结束本回合。有新工作时服务会自动唤醒。' };
+    return step;
+  }
   nextStep(identity, task) {
     const p=this.store.state.projects[identity.projectId];
     // [AI-added] 2026-09-22 09:20: A saved receipt is not yet an accepted settlement.
@@ -281,7 +297,7 @@ class Desktop {
     if (r.settled) {
       if (r.submissionHash === hash) {
         if (usage && JSON.stringify(require('./usage.cjs').normalize(usage)) !== JSON.stringify(r.usage)) throw Error('Conflicting duplicate usage');
-        return { ok: true, duplicate: true, state: t.state, ...this.nextStep(identity,t) };
+        return { ok: true, duplicate: true, state: t.state, ...this.settlementStep(identity,t) };
       }
       throw Error('Attempt already settled or conflicting duplicate');
     }
@@ -302,7 +318,7 @@ class Desktop {
     if(!this.d.pendingSettlements.has(r.id))this.d.settle(p.id,t.id,r.id,receipt);
     this.d.tick();
     const current=this.store.state.projects[p.id].tasks[t.id];
-    return { ok: !this.d.pendingSettlements.has(r.id),receiptPersisted:true,settlementPending:this.d.pendingSettlements.has(r.id),state: current.state, ...this.nextStep(identity,current) };
+    return { ok: !this.d.pendingSettlements.has(r.id),receiptPersisted:true,settlementPending:this.d.pendingSettlements.has(r.id),state: current.state, ...this.settlementStep(identity,current) };
   }
   plan(identity, task) {
     if (identity.role !== 'brain') throw Error('Only brain can create tasks');

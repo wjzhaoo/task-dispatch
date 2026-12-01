@@ -41,10 +41,10 @@ function fixture(t) {
     const worker = desktop.claim(identities.worker); assert.equal(worker.taskId, taskId);
     fs.writeFileSync(path.join(workspace, taskId + '.txt'), taskId, 'utf8');
     desktop.submit(identities.worker, { taskId, attemptId: worker.attemptId, result: { projectId, taskId, attemptId: worker.attemptId, role: 'worker', status: 'submitted', summary: 'implemented', checks: [], unverified: [] } });
-    await drain(); wake.park(identities.worker);
+    await drain();
     const reviewer = desktop.claim(identities.reviewer); assert.equal(reviewer.taskId, taskId);
     desktop.submit(identities.reviewer, { taskId, attemptId: reviewer.attemptId, result: { projectId, taskId, attemptId: reviewer.attemptId, role: 'reviewer', artifactId: reviewer.artifactId, verdict: 'pass', summary: 'checked', findings: [] } });
-    await drain(); wake.park(identities.reviewer);
+    await drain();
     const brain = desktop.claim(identities.brain); assert.equal(brain.kind, 'stage_review');
     stages.submit(desktop, identities.brain, { roundId: brain.roundId, attemptId: brain.attemptId, result: require('./stage-fixture.cjs').finalResult(brain) });
     await drain(); desktop.claim(identities.brain);
@@ -81,7 +81,6 @@ test('two real stages finish two goals in order while retaining the same binding
   const contract = x.p().reviewStages['r-A'].contractHash, artifact = x.p().tasks.A.artifactId;
   assert.equal(x.p().tasks.A.goalId, x.first.goalId); assert.equal(x.p().reviewStages['r-A'].goalId, x.first.goalId);
   x.desktop.finishGoal(x.identities.brain, { goalId: x.first.goalId, summary: '第一目标通过完整阶段终审' });
-  x.wake.park(x.identities.brain); x.d.tick();
   assert.equal(x.p().goals[x.first.goalId].state, 'completed'); assert.equal(x.p().activeGoalId, second.goalId);
   const reset = { action: 'reset-task', projectId: x.p().id, taskId: 'A', confirmText: 'A', confirmed: true, confirmedStopped: true, reason: '检查历史目标重置' };
   const admin = { d: x.d, monitor: { wake: { busy: false } } };
@@ -91,8 +90,9 @@ test('two real stages finish two goals in order while retaining the same binding
   assert.equal(x.p().planning.id, planningId);
   assert.throws(() => x.desktop.plan(x.identities.brain, { ...x.p().tasks.A }), /其他目标/);
   await x.passGoal('B');
-  x.desktop.finishGoal(x.identities.brain, { goalId: second.goalId, summary: '第二目标通过完整阶段终审' });
-  assert.equal(x.wake.park(x.identities.brain).parked, true); x.d.tick();
+  const finished = x.desktop.finishGoal(x.identities.brain, { goalId: second.goalId, summary: '第二目标通过完整阶段终审' });
+  assert.equal(finished.parked, true); assert.equal(finished.nextAction, 'standby');
+  assert.equal(setup.team(x.desktop, x.p()).ready, 3);
   assert.equal(x.p().activeGoalId, null); assert.equal(x.p().completedAt, undefined); assert.equal(x.p().planning, undefined);
   assert.equal(x.p().reviewStages['r-A'].contractHash, contract); assert.equal(x.p().tasks.A.artifactId, artifact);
   assert.deepEqual(Object.fromEntries(Object.entries(x.p().bindings).map(([key, b]) => [key, b.clientId])), bindings);
@@ -100,6 +100,74 @@ test('two real stages finish two goals in order while retaining the same binding
   require('../runtime/core/lifecycle.cjs').apply(admin, reset);
   assert.equal(x.p().tasks.A.goalId, x.first.goalId); assert.equal(x.p().activeGoalId, x.first.goalId); assert.equal(x.p().goals[x.first.goalId].state, 'active');
   assert.equal(x.p().goals[second.goalId].state, 'completed'); assert.equal(x.p().paused, true); assert.equal(x.p().reviewStages['r-A'].state, 'reset');
+});
+
+test('resuming a Web reset replans the existing tasks and wakes each owner without a manual park', async t => {
+  const x = fixture(t); await x.connect();
+  const { brain, worker, reviewer } = x.identities, projectId = x.p().id;
+  const sent = [];
+  x.wake.adapter.send = async (binding, message) => sent.push({ thread: binding.threadId, message });
+  x.desktop.claim(brain);
+  x.desktop.plan(brain, { id: 'T', title: 'T', instructions: '实现', acceptance: '正确', allowedPaths: ['T.txt'], workerId: 'default', requiredCapability: 'general' });
+  const stage = { stageId: 'original', roundId: 'original-r1', milestone: '集成', acceptance: '正确', members: [{ taskId: 'T' }] };
+  stages.register(x.desktop, brain, stage); await x.drain();
+  const original = x.desktop.claim(worker);
+  const reviewerArmedAt = x.p().bindings.reviewer.armedAt;
+  const admin = { d: x.d, monitor: { wake: x.wake } };
+  const reset = { action: 'reset-task', projectId, taskId: 'T', confirmText: 'T', confirmed: true, reason: '重新核对任务' };
+  const lifecycle = require('../runtime/core/lifecycle.cjs');
+  const settlements = x.d.pendingSettlements;
+  const outstanding = {projectId,taskId:'T',attemptId:original.attemptId,exhausted:true};
+  settlements.set(original.attemptId,outstanding);
+  settlements.set('unrelated',{...outstanding,projectId:'another-project'});
+  assert.throws(() => lifecycle.apply(admin, reset), /已停止/);
+  assert.equal(x.p().bindings.worker.armed, false);
+  assert.equal(settlements.has(original.attemptId),true);
+  lifecycle.apply(admin, { ...reset, confirmedStopped: true });
+  assert.equal(settlements.has(original.attemptId),false);assert.equal(settlements.has('unrelated'),true);
+  settlements.delete('unrelated');
+  assert.equal(x.p().paused, true);
+  assert.equal(x.p().bindings.reviewer.armedAt, reviewerArmedAt);
+  x.d.tick(); await x.wake.run(); assert.deepEqual(sent, []);
+  x.d.pause(projectId, false); x.d.tick();
+  await x.wake.run(); await x.wake.run();
+  assert.deepEqual(sent.map(n => n.thread), ['brain']);
+  const plan = x.desktop.claim(brain);
+  assert.equal(plan.goalId, x.first.goalId); assert.deepEqual(plan.resetTaskIds, ['T']);
+  assert.match(plan.prompt, /stage-register/);
+  stages.register(x.desktop, brain, { ...stage, stageId: 'restored', roundId: 'restored-r1' }); await x.drain();
+  await x.wake.run(); await x.wake.run();
+  assert.deepEqual(sent.map(n => n.thread), ['brain', 'worker']);
+  const replacement = x.desktop.claim(worker);
+  assert.notEqual(replacement.attemptId, original.attemptId);
+  assert.throws(() => x.desktop.submit(worker, { taskId: 'T', attemptId: original.attemptId, result: {} }), /identity mismatch/);
+  const result = { projectId, taskId: 'T', attemptId: replacement.attemptId, role: 'worker', status: 'submitted', summary: '已完成', checks: [], unverified: [] };
+  assert.equal(x.desktop.submit(worker, { taskId: 'T', attemptId: replacement.attemptId, result }).parked, true);
+  await x.drain(); await x.wake.run(); await x.wake.run();
+  assert.deepEqual(sent.map(n => n.thread), ['brain', 'worker', 'reviewer']);
+  const review = x.desktop.claim(reviewer); assert.equal(review.taskId, 'T');
+  // An older service may already have resumed and registered a stage after clearing every peer.
+  x.store.change(s => { const b = s.projects[projectId].bindings.worker; b.armed = false; delete b.armedAt; });
+  x.d.recover();
+  assert.equal(x.p().bindings.worker.armed, true);
+  assert.equal(x.p().bindings.reviewer.armed, false);
+  assert.equal(x.desktop.claim(reviewer).attemptId, review.attemptId);
+});
+
+test('an older completed goal can accept a later Web goal after restart without another park', async t => {
+  const x = fixture(t); await x.connect(); await x.passGoal('first-task');
+  x.desktop.finishGoal(x.identities.brain, { goalId: x.first.goalId, summary: '已验收' });
+  x.store.change(s => {
+    for (const binding of Object.values(s.projects[x.p().id].bindings)) { binding.armed = false; delete binding.armedAt; }
+  });
+  assert.equal(setup.team(x.desktop, x.p()).ready, 0);
+  x.d.recover();
+  assert.equal(setup.team(x.desktop, x.p()).ready, 3);
+  const revision = x.store.state.revision;
+  x.d.recover(); assert.equal(x.store.state.revision, revision);
+  const next = x.create({ title: '随后新增目标' }); x.d.tick();
+  assert.equal(x.p().activeGoalId, next.goalId);
+  assert.equal(x.desktop.claim(x.identities.brain).goalId, next.goalId);
 });
 
 test('blocked goals hold the queue; tasks and stages cannot be registered against a different goal', async t => {

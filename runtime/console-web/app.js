@@ -1,5 +1,5 @@
-import { boardMarkup, buildBoard, renderBoard, matchesTask } from './task-board.mjs';
-import { openCreateTask, openTeamSettings, renderTeam, commandTarget } from './project-setup.mjs';
+import { boardMarkup, buildBoard, renderBoard, matchesTask, endpointName, statusTone, taskStatus } from './task-board.mjs';
+import { openCreateTask, openTeamSettings, renderTeam, commandTarget, rebindStatus } from './project-setup.mjs';
 import { commandLabels, lifecycleActions, needsDialog, retryChoice, submitLabel, buildCommand } from './command-policy.mjs';
 // [AI-added] 2026-09-19 00:25: Unified single-port console SPA. Home view renders the system project catalog; project view talks to the owning service through the catalog gateway (/catalog/api/p/<key>/*). Text-only rendering; authenticated same-origin monitoring and controls.
 const $ = id => document.getElementById(id);
@@ -200,7 +200,7 @@ function card(project) {
   const article = node('article', undefined, 'project-card');
   const stateText = !project.workspaceExists ? '工作目录不存在' : !project.dataExists ? '项目缓存不可用' : project.completed ? '已完成' : project.paused ? '已暂停' : project.online ? '运行中' : '已登记';
   const bad = !project.workspaceExists || !project.dataExists;
-  article.append(badge(stateText, bad ? 'error card-state' : 'muted card-state'));
+  article.append(badge(stateText, 'card-state ' + statusTone(bad ? 'error' : project.completed ? 'completed' : project.paused ? 'paused' : project.online ? 'running' : 'unknown')));
   article.append(node('h3', name(project)));
   article.append(node('code', project.workspace));
   const outdated = project.online && consoleVersion && project.serviceVersion && project.serviceVersion !== consoleVersion;
@@ -238,7 +238,9 @@ function showProject(key) {
   titleWrap.append(pathEl, pills);
   const cluster = node('div', undefined, 'status-cluster'); cluster.id = 'status-cluster';
   cluster.innerHTML = '<div class="status-main"><span id="svc-dot" class="status-dot"></span><div><div id="svc-status" class="status-title">正在连接服务…</div><div id="svc-meta" class="status-meta">等待本地调度服务返回快照</div></div></div><div class="status-metrics"><div class="metric"><span class="metric-label">进程号 PID</span><span id="svc-pid" class="metric-value mono">—</span></div><div class="metric"><span class="metric-label">运行版本</span><span id="svc-version" class="metric-value">—</span></div><div class="metric"><span class="metric-label">已运行</span><span id="svc-uptime" class="metric-value">—</span></div><div class="metric"><span class="metric-label">启动时间</span><span id="svc-started" class="metric-value">—</span></div></div>';
-  head.append(titleWrap, cluster);
+  const workStrip = node('section', undefined, 'current-work'); workStrip.id = 'current-work'; workStrip.hidden = true;
+  workStrip.setAttribute('aria-label', '当前工作');
+  head.append(titleWrap, cluster, workStrip);
   const tabs = node('nav', undefined, 'tabs');
   for (const [id, text] of [['overview', '总览'], ['tasks', '任务'], ['events', '事件']]) {
     const b = node('button', undefined, 'tab'); b.dataset.tab = id;
@@ -255,7 +257,7 @@ function showProject(key) {
   const tasksPanel = node('section', undefined, 'tab-panel'); tasksPanel.id = 'tab-tasks'; tasksPanel.hidden = true;
   tasksPanel.innerHTML = boardMarkup;
   const eventsPanel = node('section', undefined, 'tab-panel'); eventsPanel.id = 'tab-events'; eventsPanel.hidden = true;
-  eventsPanel.innerHTML = '<section class="panel"><div class="panel-heading"><div><h2>交互事件</h2><p>实时变化与保留期内历史</p></div><button id="pause-events">暂停滚动</button></div><div class="filters"><input id="search" placeholder="搜索错误、事件或编号" aria-label="搜索事件"><select id="level" aria-label="事件等级"><option value="">所有等级</option><option value="error">错误</option><option value="info">信息</option></select><select id="provider" aria-label="平台"><option value="">所有平台</option><option>qoder</option><option>codex</option><option>mimo</option><option>opencode</option><option>codearts</option><option>dsh</option></select><button id="filter-events">筛选</button><button id="clear-filter">清除对象筛选</button></div><div id="event-scope" class="subtle scope"></div><div id="events" class="event-list"></div><button id="older" class="load-more">加载更早事件</button></section>';
+  eventsPanel.innerHTML = '<section class="panel"><div class="panel-heading"><div><h2>交互事件</h2><p>实时变化与保留期内历史</p></div><button id="pause-events">暂停滚动</button></div><div class="filters"><input id="search" placeholder="搜索错误、事件或编号" aria-label="搜索事件"><select id="level" aria-label="事件等级"><option value="">所有等级</option><option value="error">错误</option><option value="info">信息</option></select><select id="provider" aria-label="平台"><option value="">所有平台</option><option>qoder</option><option>codex</option><option>mimo</option><option>opencode</option><option>codearts</option><option>antigravity</option><option>dsh</option></select><button id="filter-events">筛选</button><button id="clear-filter">清除对象筛选</button></div><div id="event-scope" class="subtle scope"></div><div id="events" class="event-list"></div><button id="older" class="load-more">加载更早事件</button></section>';
   view.append(back, head, tabs, overviewPanel, tasksPanel, eventsPanel);
   $('task-filter').onchange = () => renderTasks();
   $('task-stage').onchange = () => renderTasks();
@@ -373,6 +375,31 @@ function renderProjectActions(p) {
   const hint = p?.completedAt ? '项目已结束，可重新开启。' : p?.paused ? '项目已暂停，当前回合可完成，继续后恢复后续调度。' : p?.activeGoalId ? '当前目标执行中；新目标点击「加入队列」即可排队。' : p?.team?.ready !== p?.team?.total ? `等待成员就绪 ${p?.team?.ready || 0} / ${p?.team?.total || 0}，齐备后才能点击开始。` : '成员已就绪。选择目标并点击开始；接入本身不会启动任务。';
   panel.replaceChildren(node('h2', '项目操作'), controls, node('p', hint, 'subtle'));
 }
+
+function openWork(work) {
+  if (work.stageId) {
+    ctx.selected = null;
+    $('task-goal').value = ''; $('task-stage').value = work.stageId;
+    $('task-filter').value = 'all'; $('task-search').value = '';
+    switchTab('tasks'); loadEvents();
+    $('tasks').scrollIntoView({ block:'nearest' });
+  } else if (work.taskIds.length) selectTask(work.taskIds[0]);
+  else selectConnection(work.connection.id);
+}
+function workButton(work, withEndpoint = false) {
+  const b = node('button', undefined, 'work-link ' + statusTone(work.phase));
+  b.type = 'button';
+  b.append(node('strong', work.label), document.createTextNode([withEndpoint && endpointName(work.connection), work.subject].filter(Boolean).join(' · ')));
+  b.onclick = event => { event.stopPropagation(); openWork(work); };
+  return b;
+}
+function standbyStatus(c, claimed) {
+  if (!c.wakeEnabled) return ['未配置唤醒', 'unconfigured'];
+  if (!c.armed) return ['未待命', claimed ? 'idle' : 'not_parked'];
+  if (c.observationStale) return ['已获待命授权 · 观测过期', 'stale'];
+  if (c.observation?.status === 'unreachable') return ['已获待命授权 · 通道不可达', 'unreachable'];
+  return [c.provider === 'qoder' ? '已获待命授权 · 桥接可达' : '已获待命授权', 'armed'];
+}
 function renderProject() {
   const snapshot = ctx?.snapshot;
   if (!snapshot) return;
@@ -380,7 +407,12 @@ function renderProject() {
   if (p) $('p-name').textContent = name(p);
   $('add-goal').disabled = !p || !!p.archivedAt || !!p.readOnly;
   renderProjectActions(p);
+  const board = buildBoard(p || {}), work = board.work;
+  const strip = $('current-work'); strip.hidden = !p;
+  strip.replaceChildren(node('h2', p?.readOnly || !ctx.connected ? '最近工作记录' : '当前工作'),
+    ...(work.length ? work.map(w => workButton(w, true)) : [node('span', '暂无在途工作', 'subtle')]));
   renderTeam(p, {
+    work,
     onMemberAction: (action, binding, invitationId) => openCommand(action, null, { binding, invitationId }),
     onInvite: async (project, member) => {
       try { showInvitation(await papi('join-invite?' + new URLSearchParams({ projectId: project.id, binding: member.binding }))); }
@@ -404,7 +436,7 @@ function renderProject() {
   if (!p) pills.append(badge('项目未在当前服务登记', 'error'));
   else {
     if (p.archivedAt) pills.append(badge('已归档', 'muted'));
-    if (p.completedAt) pills.append(badge('已完成'));
+    if (p.completedAt) pills.append(badge('已完成', statusTone('completed')));
     if (p.paused) pills.append(badge('已暂停', 'warning'));
     if (p.readOnly) pills.append(badge('只读汇总', 'muted'));
   }
@@ -418,15 +450,19 @@ function renderProject() {
   for (const t of tasks) byState[t.state] = (byState[t.state] || 0) + 1;
   $('stats').replaceChildren(
     statCard('任务', tasks.length, Object.entries(byState).map(([s, n]) => `${label(s)} ${n}`).join(' · ') || '尚无任务', () => { $('task-filter').value = 'all'; switchTab('tasks'); }, true),
-    statCard('在途任务', tasks.filter(t => ['running', 'reviewing'].includes(t.state)).length, '执行与审核', () => { $('task-filter').value = 'active'; switchTab('tasks'); }),
+    statCard('在途任务', board.inFlight.size, '查看正在交接或处理的任务', () => {
+      $('task-filter').value = 'inflight'; $('task-goal').value = ''; $('task-stage').value = ''; $('task-search').value = ''; switchTab('tasks');
+    }),
     statCard('已绑定端', connections.length, `${connections.filter(c => c.communication === 'recent').length} 个最近有通信`, () => { switchTab('overview'); document.querySelector('#tab-overview .table-scroll')?.scrollIntoView({ behavior: 'smooth' }); }),
     statCard('需要关注', alerts.length, '点击定位告警', () => { switchTab('overview'); $('alerts').scrollIntoView({ behavior: 'smooth' }); })
   );
-  $('observed').textContent = '更新于 ' + time(snapshot.observedAt) + (connections.length > 12 ? ' · 图示前 12 个端，完整连接见表' : '');
+  $('observed').textContent = '更新于 ' + time(snapshot.observedAt) + (connections.length > 12 ? ' · 图示 12 个端，在途端优先，完整连接见表' : '');
   const brainNodes = node('div', undefined, 'node-group'), reviewerNodes = node('div', undefined, 'node-group'), workerNodes = node('div', undefined, 'node-group');
-  for (const c of connections.slice(0, 12)) {
-    const e = node('button', `${c.provider.toUpperCase()} · ${label(c.role)}`, 'node');
-    e.append(node('small', c.active.length ? `${c.active.length} 个在途阶段` : c.armed ? '等待交接' : '已绑定'));
+  const visibleConnections = [...new Set([...work.map(w => w.connection), ...connections])].slice(0, 12);
+  for (const c of visibleConnections) {
+    const activity = work.find(w => w.connection === c);
+    const e = node('button', endpointName(c), 'node ' + statusTone(activity?.phase || (c.armed ? 'armed' : 'unknown')) + (activity?.claimed ? ' is-working' : ''));
+    e.append(node('small', activity ? [activity.label, activity.subject].filter(Boolean).join(' · ') : c.handoverPending ? '等待安全交接' : c.armed ? '已待命' : '已绑定', 'node-status'));
     e.onclick = () => selectConnection(c.id);
     (c.role === 'brain' ? brainNodes : c.role === 'reviewer' ? reviewerNodes : workerNodes).append(e);
   }
@@ -436,12 +472,16 @@ function renderProject() {
   const service = node('div', '调度服务', 'node service'); service.append(node('small', '事件 · 队列 · 交接'));
   $('topology').replaceChildren(brainNodes, node('span', '⇄', 'arrow'), reviewerNodes, node('span', '⇄', 'arrow'), service, node('span', '⇄', 'arrow'), workerNodes);
   $('connections').replaceChildren(...connections.map(c => {
-    const tr = node('tr', undefined, ctx.selected?.kind === 'connection' && ctx.selected.id === c.id ? 'selected' : '');
-    const title = node('td', `${c.provider.toUpperCase()} / ${label(c.role)}`); title.append(node('small', c.workerId || c.binding));
-    const communication = node('td'); communication.append(badge(label(c.communication), c.communication === 'unknown' ? 'muted' : ''));
-    const wakeText = !c.wakeEnabled ? '未配置唤醒' : !c.armed ? '未 park' : c.observationStale ? '已获待命授权 · 实时观测过期' : c.observation?.status === 'unreachable' ? '已获待命授权 · 通道不可达' : c.provider === 'qoder' ? '已获待命授权 · 桥接可达' : '已获待命授权';
-    const wake = node('td'); wake.append(badge(wakeText, !c.armed || c.observation?.status === 'unreachable' ? 'muted' : ''));
-    const state = node('td', c.active.map(a => `${a.taskId} · ${a.claimed ? '已领取' : '待领取'}`).join('，') || '暂无在途任务');
+    const activities = work.filter(w => w.connection === c), activity = activities[0];
+    const tr = node('tr', undefined, statusTone(activity?.phase) + (activity?.claimed ? ' is-working' : '') + (ctx.selected?.kind === 'connection' && ctx.selected.id === c.id ? ' selected' : ''));
+    const title = node('td', endpointName(c)); title.append(node('small', c.binding));
+    const communication = node('td'); communication.append(badge(label(c.communication), statusTone(c.communication)));
+    const [wakeText, wakeStatus] = standbyStatus(c, activity?.claimed);
+    const wake = node('td'); wake.append(badge(wakeText, statusTone(wakeStatus)));
+    const state = node('td');
+    if (activities.length) state.append(...activities.map(w => workButton(w)));
+    else state.append(badge('暂无在途工作', statusTone('idle')));
+    if (c.handoverPending) state.append(badge('等待安全交接', statusTone('configuring')));
     const observed = node('td', time(c.observation?.checkedAt || c.contact?.lastRequestAt)); observed.append(node('small', c.observation?.source || '客户端请求'));
     tr.append(title, communication, wake, state, observed);
     tr.onclick = () => selectConnection(c.id);
@@ -456,21 +496,31 @@ function renderProject() {
     return e;
   }));
   if (!alerts.length) $('alerts').append(node('div', '当前没有待处理异常', 'empty'));
-  renderTasks();
+  renderTasks(board);
   renderEvents();
 }
-function detailRows(entries) { const dl = node('dl'); for (const [k, v] of entries) { dl.append(node('dt', k), node('dd', String(v ?? '未观测'))); } return dl; }
+function detailRows(entries) {
+  const dl = node('dl');
+  for (const [key, value] of entries) {
+    const dd = node('dd'); dd.append(value?.nodeType ? value : String(value ?? '未观测'));
+    dl.append(node('dt', key), dd);
+  }
+  return dl;
+}
 function renderConnectionDetail() {
   const box = $('connection-detail');
   const sel = ctx.selected;
   if (sel?.kind !== 'connection') { box.hidden = true; box.replaceChildren(); return; }
   const c = currentProject()?.connections.find(c => c.id === sel.id);
   if (!c) { box.hidden = false; box.replaceChildren(node('p', '该绑定已移除或被新会话替换。')); return; }
-  const o = c.observation;
+  const o = c.observation, invite = rebindStatus(c.rebindInvitation);
   box.hidden = false;
   box.replaceChildren(
-    node('h3', `${c.provider.toUpperCase()} · ${label(c.role)} · 连接详情`),
-    detailRows([['绑定代次', c.clientId], ['会话', c.sessionId || '未提供'], ['最近请求', c.contact ? `${fullTime(c.contact.lastRequestAt)} / ${c.contact.action}` : '未观测'], ['改绑邀请', c.rebindInvitation ? `${c.rebindInvitation.id} / ${c.rebindInvitation.status} / ${fullTime(c.rebindInvitation.expiresAt)}` : '无'], ['待命授权', c.wakeEnabled ? c.armed ? '有效（允许下一项任务唤醒）' : '未 park' : '未配置'], ['授权时间', c.armed ? fullTime(c.armedAt) : '—'], ['实时宿主状态', `${label(o?.status)}${c.observationStale ? '（观测过期）' : ''}`], ['证据来源', o?.source], ['观测时间', fullTime(o?.checkedAt)], ['最近错误', c.continuationError || o?.error || '无']])
+    node('h3', endpointName(c) + ' · 连接详情'),
+    detailRows([['绑定代次', c.clientId], ['会话', c.sessionId || '未提供'], ['最近请求', c.contact ? `${fullTime(c.contact.lastRequestAt)} / ${c.contact.action}` : '未观测'],
+      ['改绑邀请', invite ? badge(invite.text, invite.tone) : '无'], ...(invite ? [['邀请编号', c.rebindInvitation.id], ['邀请有效期至', fullTime(c.rebindInvitation.expiresAt)]] : []),
+      ['待命授权', c.wakeEnabled ? c.armed ? '有效（允许下一项任务唤醒）' : '未待命' : '未配置'], ['授权时间', c.armed ? fullTime(c.armedAt) : '—'],
+      ['实时宿主状态', badge(`${label(o?.status)}${c.observationStale ? '（观测过期）' : ''}`, statusTone(c.observationStale ? 'stale' : o?.status))], ['证据来源', o?.source], ['观测时间', fullTime(o?.checkedAt)], ['最近错误', c.continuationError || o?.error || '无']])
   );
   if (c.provider === 'qoder') box.append(node('h3', 'Qoder 直接桥接'), detailRows([['桥接状态', o?.status === 'unreachable' ? '不可达' : o?.checkedAt ? '可达' : '未观测'], ['会话状态', label(o?.status)], ['最近探测', fullTime(o?.checkedAt)], ['说明', '任务由 App Plugin 直接续接原会话；送达后仍需检查任务是否 claim。']]));
 }
@@ -490,38 +540,45 @@ function taskActions(t) {
 function boardOptions() {
   return { view:ctx.boardView || 'graph', query:$('task-search').value, goal:$('task-goal').value, stage:$('task-stage').value, filter:$('task-filter').value, selected:ctx.selected?.kind === 'task' ? ctx.selected.id : null };
 }
-function renderTasks() {
+function renderTasks(board) {
   if (!$('tasks')) return;
-  renderBoard($('tab-tasks'), currentProject() || {}, boardOptions(), {
+  const project = currentProject() || {};
+  board ||= buildBoard(project);
+  renderBoard($('tab-tasks'), project, boardOptions(), {
     select:selectTask, taskActions,
     stage:id => { $('task-stage').value = id; $('task-filter').value = 'all'; $('task-search').value = ''; renderTasks(); }
-  });
-  renderTaskDetail();
+  }, board);
+  renderTaskDetail(board);
 }
-function renderTaskDetail() {
+function renderTaskDetail(board) {
   const box = $('task-detail');
   const sel = ctx.selected;
   if (sel?.kind !== 'task') { box.hidden = true; box.replaceChildren(); return; }
   const t = currentProject()?.tasks.find(t => t.id === sel.id);
   if (!t) { box.hidden = false; box.replaceChildren(node('p', '该任务已移除。')); return; }
   box.hidden = false;
-  box.replaceChildren(node('h3', `${t.id} · ${(t.stageHeld?'初审通过，等待阶段终审':label(t.state))}`), detailRows([['任务', t.title], ['所属目标', currentProject()?.goals?.find(goal => goal.id === t.goalId)?.title || t.goalId || '未关联目标'], ['契约版本', t.contractRevision], ['依赖', t.dependsOn.join('、') || '无'],
+  const group = board.stages.find(s => s.id === t.stageId);
+  const owner = board.workByTask.get(t.id), status = taskStatus(t, owner);
+  const heading = node('h3', t.id + ' · '); heading.append(badge(status.text, statusTone(status.key)));
+  box.replaceChildren(heading, detailRows([['任务', t.title], ...(owner ? [['当前处理端', endpointName(owner.connection) + ' · ' + owner.label]] : []), ['所属目标', currentProject()?.goals?.find(goal => goal.id === t.goalId)?.title || t.goalId || '未关联目标'], ['契约版本', t.contractRevision], ['依赖', t.dependsOn.join('、') || '无'],
     ['替代目标', (t.supersedes || []).join('、') || '无'], ['解决依据', t.resolution ? `${t.resolution.replacementTaskId}：${t.resolution.reason}` : '无'],
     ['大脑处置', ['blocked','uncertain'].includes(t.state) && t.attention?.waitReason ? '等待用户决定：' + t.attention.waitReason : ['blocked','uncertain'].includes(t.state) && t.attention?.remediationTaskId ? '替代任务处理中：' + t.attention.remediationTaskId : ['blocked','uncertain'].includes(t.state) && t.attention ? '阻塞尚未解决，等待大脑实际处置' : '无'], ['当前错误', t.error || '无']]));
   box.append(taskActions(t));
-  const board = buildBoard(currentProject()), group = board.stages.find(s => s.id === t.stageId);
   box.append(node('h3', board.reviews.get(t.id).text));
   if (group) {
     box.append(detailRows([['所属阶段', group.latest.milestone], ['本次整体审核范围', [...group.taskIds].join('、')], ['最新轮次', group.latest.id]]));
-    for (const r of group.rounds.filter(r => r.reviewTaskIds.includes(t.id))) {
+    for (const r of group.rounds.filter(r => (r.reviewTaskIds || r.members.map(m => m.taskId)).includes(t.id))) {
       box.append(detailRows([['大脑终审轮次', r.id], ['阶段结论', ({pass:'通过',needs_fix:'需补修',blocked:'阻塞'}[r.verdict] || '尚未结算')], ['终审领取', r.attempt?.claimedAt ? fullTime(r.attempt.claimedAt) : '未领取']]));
     }
   } else box.append(node('p', '尚未登记阶段，提交阶段计划后统一终审。', 'subtle'));
   for (const a of t.attempts) {
     box.append(node('h3', `${label(a.role)} · ${a.provider || '未知平台'}`));
     const timeline = node('div', undefined, 'timeline');
-    for (const [title, at] of [['已派发', a.startedAt], [`通知：${label(a.wakeNotice?.status)}`, a.wakeNotice?.at], ['已领取', a.claimedAt], [a.progress?.stage ? `${label(a.progress?.stage)} · ${a.progress?.summary}` : '暂无进度上报', a.progress?.at], [a.settled ? '已结算' : '等待下一步', null]]) {
-      const step = node('div', title, 'step'); step.append(node('small', at ? fullTime(at) : '—')); timeline.append(step);
+    for (const [title, at, state] of [['已派发', a.startedAt, 'prepared'], [`通知：${label(a.wakeNotice?.status)}`, a.wakeNotice?.at, a.wakeNotice?.status],
+      [a.claimedBy ? '已领取' : a.settled ? '无领取记录' : '待领取', a.claimedAt, a.claimedBy ? 'claimed' : 'unknown'],
+      [a.progress?.stage ? `${label(a.progress.stage)} · ${a.progress.summary}` : '暂无进度上报', a.progress?.at, a.progress?.stage],
+      [a.settled ? '已结算' : '等待下一步', a.settledAt, a.settled ? 'settled' : 'unknown']]) {
+      const step = node('div', title, 'step ' + statusTone(state)); step.append(node('small', at ? fullTime(at) : '—')); timeline.append(step);
     }
     box.append(timeline);
     const u = a.usage, usageText = u ? `输入 ${u.inputTokens ?? '未知'}（缓存 ${u.cachedInputTokens ?? '未知'}），输出 ${u.outputTokens ?? '未知'}（推理 ${u.reasoningOutputTokens ?? '未知'}）` : `未统计：${a.usageStatus?.message || '原因未知'}`;
@@ -530,7 +587,7 @@ function renderTaskDetail() {
 }
 function selectTask(id) {
   const board = buildBoard(currentProject()), task = board.byId.get(id);
-  if (task && !matchesTask(task, board, boardOptions())) { $('task-filter').value = 'all'; $('task-stage').value = ''; $('task-search').value = ''; }
+  if (task && !matchesTask(task, board, boardOptions())) { $('task-filter').value = 'all'; $('task-goal').value = ''; $('task-stage').value = ''; $('task-search').value = ''; }
   ctx.selected = { kind: 'task', id }; switchTab('tasks'); loadEvents();
   [...document.querySelectorAll('.board-task')].find(e => e.dataset.taskId === id)?.scrollIntoView({ block:'nearest', inline:'nearest' });
 }
@@ -561,7 +618,12 @@ function renderEvents() {
   list.replaceChildren(...ctx.events.filter(matchesEvent).slice(0, 600).map(e => {
     const row = node('div', undefined, 'event ' + e.level);
     const content = node('div');
-    content.append(node('strong', `${label(e.type)}${e.action ? ' / ' + e.action : ''}${e.status ? ' · ' + label(e.status) : ''}`), node('p', e.error || e.summary || [e.projectId, e.taskId, e.binding].filter(Boolean).join(' / ')), node('code', `${e.attemptId ? e.attemptId.slice(0, 12) + ' · ' : ''}#${e.sequence}${e.durationMs !== undefined ? ' · ' + e.durationMs + ' ms' : ''}`));
+    const title = node('strong', label(e.type) + (e.action ? ' / ' + e.action : ''));
+    if (e.status) {
+      const state = typeof e.status === 'number' ? (e.status >= 400 ? 'error' : 'completed') : e.status;
+      title.append(document.createTextNode(' '), badge(label(e.status), statusTone(state)));
+    }
+    content.append(title, node('p', e.error || e.summary || [e.projectId, e.taskId, e.binding].filter(Boolean).join(' / ')), node('code', `${e.attemptId ? e.attemptId.slice(0, 12) + ' · ' : ''}#${e.sequence}${e.durationMs !== undefined ? ' · ' + e.durationMs + ' ms' : ''}`));
     row.append(node('time', time(e.at)), node('span', undefined, 'dot'), content);
     return row;
   }));
@@ -585,7 +647,7 @@ function subscribe() {
   const stream = new EventSource(`/catalog/api/p/${ctx.key}/stream?cursor=${ctx.snapshot.cursor}&instanceId=${encodeURIComponent(ctx.snapshot.instanceId)}`);
   ctx.stream = stream;
   stream.onopen = () => { ctx.connected = true; live(true); renderHealth(); };
-  stream.onerror = () => { ctx.connected = false; live(false); banner('与服务的实时连接已断开，当前显示最后快照。服务停止后请返回项目目录重新进入。'); };
+  stream.onerror = () => { ctx.connected = false; live(false); const heading = $('current-work')?.querySelector('h2'); if (heading) heading.textContent = '最近工作记录'; banner('与服务的实时连接已断开，当前显示最后快照。服务停止后请返回项目目录重新进入。'); };
   stream.addEventListener('snapshot', e => { ctx.snapshot = JSON.parse(e.data); ctx.connected = true; live(true); renderProject(); });
   stream.addEventListener('reset', () => { loadEvents(); });
   stream.addEventListener('event', e => {

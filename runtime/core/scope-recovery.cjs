@@ -1,6 +1,7 @@
 'use strict';
 const path=require('node:path');
 const {id,sha}=require('./storage.cjs');
+const {bindingKey,restoreStandby}=require('./bindings.cjs');
 // [AI-added] 2026-09-14 20:03
 const {allowed,ignored,difference,loadSnapshot,manifest}=require('./snapshot.cjs');
 const authorityFile=f=>/(^|\/)(plan|contract|status)\.md$/i.test(f)||/(^|\/)tasks\//i.test(f)||/(^|[-_])(review|acceptance|handoff|closeout|status|plan|contract)([-_.]|$)/i.test(path.posix.basename(f));
@@ -26,6 +27,7 @@ function queue(d,p,t,run,candidate,result,receipt,targets){
   beforeDirectory:path.join(d.artifacts,originalBaselineId,'tree'),rejectedDirectory:path.join(d.artifacts,candidate.id,'tree')};
  d.store.change(s=>{const q=s.projects[p.id].tasks[t.id],a=q.attempts.find(a=>a.id===run.id);q.scopeReturns=count;q.scopeRecovery=recovery;q.currentWorkerId=recovery.workerId;
   a.settled=true;a.settledAt ||=new Date().toISOString();a.submissionHash=sha(receipt.text);a.scopeRejectedArtifactId=candidate.id;
+  restoreStandby(s.projects[p.id],bindingKey(a),a.claimedBy);
   q.workerReport=result;q.error='Out-of-scope changes: '+targets.map(x=>x.path).join(', ');q.resumePhase='worker';q.state='ready';
   d.store.event(s,'scope_returned',{projectId:p.id,taskId:t.id,attemptId:run.id,paths:targets.map(x=>x.path)});});
  if(count>2||result.status==='blocked')alert(d,p,t,count>2?'越界纠正已连续失败两轮，需要大脑处理；不要继续重试。':result.summary);

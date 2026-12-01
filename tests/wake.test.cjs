@@ -56,19 +56,81 @@ test('binding workspace mismatch rejected, park with pending job returns it dire
  await x.bind();x.add();assert.ok(x.wake.park(x.identity).job);await x.wake.run();assert.equal(x.sends(),0);
 });
 
-test('submit tells a wake-bound worker to park and exposes real binding readiness',async t=>{
+test('settled submission persists standby even when the model ends before another command',async t=>{
  const x=setup(t);await x.bind();x.add();
  const j=x.desktop.claim(x.identity);
  const result={projectId:j.projectId,taskId:j.taskId,attemptId:j.attemptId,role:'worker',status:'submitted',summary:'No file changes',checks:[],unverified:[]};
  const reply=x.desktop.submit(x.identity,{taskId:j.taskId,attemptId:j.attemptId,result});
- assert.equal(reply.nextAction,'park');assert.match(reply.nextInstruction,/实际调用 park/);
+ assert.equal(reply.nextAction,'standby');assert.equal(reply.parked,true);
  assert.equal(x.desktop.status(x.identity).connections[0].wakeEnabled,true);
- assert.equal(x.desktop.status(x.identity).connections[0].armed,false);
+ const saved=JSON.parse(fs.readFileSync(x.store.file,'utf8')).projects[j.projectId].bindings.worker;
+ assert.equal(saved.armed,true);
+ const duplicate=x.desktop.submit(x.identity,{taskId:j.taskId,attemptId:j.attemptId,result});
+ assert.equal(duplicate.duplicate,true);assert.equal(duplicate.parked,true);
+ assert.equal(x.store.state.projects[j.projectId].bindings.worker.armedAt,saved.armedAt);
  assert.equal(x.wake.park(x.identity).parked,true);
  assert.equal(x.desktop.status(x.identity).connections[0].armed,true);
  assert.equal(x.desktop.status(x.identity).connections[0].wakeState,'standby_authorized');
  assert.match(x.desktop.status(x.identity).connections[0].armedAt,/^\d{4}-/);
  await Promise.all([...x.d.active.values()].map(a=>a.promise));
+});
+
+test('a pause preserves a claimed attempt, and a blocked receipt arms its owner for one retry',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();
+ const job=x.desktop.claim(x.identity),p=()=>x.store.state.projects[job.projectId];
+ await Promise.all([...x.d.active.values()].map(a=>a.promise));
+ x.d.pause(job.projectId,true);
+ const paused=x.wake.park(x.identity);
+ assert.equal(paused.parked,false);assert.equal(p().bindings.worker.armed,false);
+ assert.equal(x.run().claimedBy,x.identity.clientId);assert.equal(x.run().id,job.attemptId);
+ const result={projectId:job.projectId,taskId:job.taskId,attemptId:job.attemptId,role:'worker',status:'blocked',summary:'缺少输入',checks:[],unverified:[]};
+ const input={taskId:job.taskId,attemptId:job.attemptId,result};
+ const receipt=x.desktop.submit(x.identity,input);
+ assert.equal(receipt.nextAction,'attention');assert.equal(receipt.parked,true);assert.equal(p().tasks.T.state,'blocked');
+ await x.wake.run();assert.equal(x.sends(),0);
+ x.d.pause(job.projectId,false);x.d.retry(job.projectId,job.taskId,false,'已补齐输入');x.d.tick();
+ await Promise.all([...x.d.active.values()].map(a=>a.promise));
+ await x.wake.run();await x.wake.run();assert.equal(x.sends(),1);
+ const retry=x.desktop.claim(x.identity);assert.notEqual(retry.attemptId,job.attemptId);
+ assert.equal(x.desktop.submit(x.identity,input).parked,undefined);assert.equal(p().bindings.worker.armed,false);
+ assert.equal(x.desktop.claim(x.identity).attemptId,retry.attemptId);
+});
+
+test('Web Continue wakes an interrupted Codex owner once with the same attempt and waits for host idle',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();
+ const job=x.desktop.claim(x.identity),p=()=>x.store.state.projects[job.projectId];
+ await x.wake.run();assert.equal(x.sends(),0);
+ x.d.pause(job.projectId,true);await x.wake.run();assert.equal(x.sends(),0);
+ x.status('active');x.d.pause(job.projectId,false);x.d.pause(job.projectId,false);
+ await x.wake.run();assert.equal(x.sends(),0);
+ x.status('idle');await Promise.all([x.wake.run(),x.wake.run()]);await x.wake.run();
+ assert.equal(x.sends(),1);assert.equal(p().resumeWake.status,'sent');
+ assert.equal(p().bindings.worker.armed,false);assert.equal(x.run().claimedBy,x.identity.clientId);
+ assert.equal(x.desktop.claim(x.identity).attemptId,job.attemptId);assert.equal(p().resumeWake,undefined);
+ assert.equal(p().tasks.T.attempts.length,1);
+});
+
+test('a manual reclaim during the host check cancels the pending Web Continue notice',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();
+ const job=x.desktop.claim(x.identity);x.d.pause(job.projectId,true);x.d.pause(job.projectId,false);
+ const read=x.adapter.read;
+ x.adapter.read=async()=>{assert.equal(x.desktop.claim(x.identity).attemptId,job.attemptId);return read();};
+ await x.wake.run();assert.equal(x.sends(),0);
+});
+
+test('a lost reply to a Continue notice preserves ownership and does not resend on restart',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();
+ const job=x.desktop.claim(x.identity);x.d.pause(job.projectId,true);x.d.pause(job.projectId,false);
+ x.fail();await x.wake.run();
+ const notice=x.store.state.projects[job.projectId].resumeWake;
+ assert.equal(notice.status,'uncertain');assert.equal(x.sends(),1);
+ const restarted=new Wake(x.desktop,x.adapter);
+ await restarted.run();assert.equal(x.sends(),1);
+ const read=x.adapter.read;
+ x.adapter.read=async()=>({...await read(),turns:[{items:[{type:'userMessage',content:[{text:notice.marker}]}]}]});
+ await restarted.run();
+ assert.equal(x.store.state.projects[job.projectId].resumeWake.status,'sent');
+ assert.equal(x.run().claimedBy,x.identity.clientId);assert.equal(x.sends(),1);
 });
 
 // [AI-added] 2026-09-17 18:47: Cover the delivered-but-unclaimed repair wake gap.

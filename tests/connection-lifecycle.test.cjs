@@ -142,6 +142,8 @@ test('wait invitations distinguish replacement clients, preserve revoked credent
   const release=hold(x,second.projectId);t.after(release);
   const current=JSON.parse(fs.readFileSync(second.credential)),invite=invitations.create(x.service.store,x.root,{projectId:second.projectId,binding:'worker:strong',clientId:current.clientId});
   const pending=await run('rebind',invite.invitationId,true);assert.equal(pending.handoverPending,true);assert.equal(pending.nextAction,'resume');assert.notEqual(pending.credential,second.credential);
+  assert.match(pending.nextCommand,/ resume --credential /);assert.ok(pending.nextCommand.includes(pending.credential));
+  assert.ok(pending.nextInstruction.includes(pending.nextCommand));
   before=fs.readFileSync(path.join(x.root,'state.json'));assert.equal((await run('rebind',invite.invitationId,true)).credential,pending.credential);assert.deepEqual(fs.readFileSync(path.join(x.root,'state.json')),before);
   release();handover.finish(x.service.dispatcher,second.projectId);
   const replacement=JSON.parse(fs.readFileSync(pending.credential)),resumed=await call(x.root,replacement,{action:'resume'});assert.equal(resumed.nextAction,'wait');assert.equal(resumed.provider,'zcode');assert.equal(x.calls.length,0);

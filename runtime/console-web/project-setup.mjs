@@ -1,8 +1,20 @@
+import { statusTone } from './task-board.mjs';
 const $ = id => document.getElementById(id);
 const element = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
 const defaults = () => [{ workerId: 'default', capability: 'general', responsibilities: '完成当前目标的实现与验证' }];
 const pathKey = value => String(value || '').replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
 const states = { draft: '待开始', queued: '排队中', active: '执行中', blocked: '阻塞', completed: '已完成', cancelled: '已取消' };
+const rebindStates = {
+  pending:['改绑邀请待新会话接入', 'queued'], claimed:['新会话已领取邀请，等待旧端结算', 'configuring'],
+  completed:['改绑已完成', 'completed'], expired:['改绑邀请已过期', 'stale'],
+  cancelled:['改绑已取消', 'cancelled'], superseded:['已由新邀请替换', 'cancelled']
+};
+export function rebindStatus(invite) {
+  if (!invite) return null;
+  const state = invite.status === 'pending' && Date.parse(invite.expiresAt) <= Date.now() ? 'expired' : invite.status;
+  const [text, key] = Object.hasOwn(rebindStates, state) ? rebindStates[state] : ['改绑状态未知', 'unknown'];
+  return {text, tone:statusTone(key)};
+}
 let createDialog, teamDialog, pendingCreate = null, createContext;
 
 function workerRow(worker, box) {
@@ -97,7 +109,7 @@ export function openTeamSettings({ project, onSave }) {
   teamDialog.showModal();
 }
 
-export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMemberAction }) {
+export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMemberAction, work = [] }) {
   let panel = $('project-team'), goalPanel = $('project-goals');
   if (!project?.team) { panel?.remove(); goalPanel?.remove(); return; }
   if (!goalPanel) { goalPanel = element('section', undefined, 'panel goals-panel'); goalPanel.id = 'project-goals'; $('stats').before(goalPanel); }
@@ -115,7 +127,7 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     const order = goal => goal.id === project.activeGoalId ? -1 : goal.state === 'queued' ? queue.indexOf(goal.id) : goal.state === 'draft' ? queue.length : queue.length + 1;
     for (const goal of [...goals].sort((a, b) => order(a) - order(b))) {
       const row = element('article', undefined, 'goal-card' + (goal.id === project.activeGoalId ? ' is-current' : ''));
-      const top = element('div', undefined, 'goal-heading'); top.append(element('h3', goal.title), element('span', states[goal.state] || goal.state, 'badge ' + (goal.state === 'blocked' ? 'error' : goal.state === 'draft' || goal.state === 'queued' ? 'warning' : ''))); row.append(top);
+      const top = element('div', undefined, 'goal-heading'); top.append(element('h3', goal.title), element('span', states[goal.state] || goal.state, 'badge ' + statusTone(goal.state))); row.append(top);
       const facts = [`执行任务 ${goal.completedTaskCount} / ${goal.taskCount}`];
       if (goal.state === 'queued') facts.push('队列第 ' + (queue.indexOf(goal.id) + 1) + ' 位');
       row.append(element('p', facts.join(' · '), 'subtle'));
@@ -135,7 +147,7 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     if (!goals.length) list.append(element('p', '尚无目标，点击「新增目标」开始。', 'subtle'));
     goalPanel.replaceChildren(heading, list);
   }
-  const signature = JSON.stringify([team, project.connections, blocked]);
+  const signature = JSON.stringify([team, project.connections, work.map(w => [w.connection.binding, w.phase, w.label, w.subject]), blocked]);
   if (panel.dataset.signature === signature) return;
   panel.dataset.signature = signature;
   const heading = element('div', undefined, 'panel-heading'), intro = element('div');
@@ -144,9 +156,21 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
   configure.title = team.canConfigure ? '调整执行员配置' : '活动目标结束后可调整成员'; configure.onclick = () => onConfigure(project); heading.append(configure);
   const grid = element('div', undefined, 'team-grid');
   for (const member of team.members) {
-    const row = element('article', undefined, 'team-member');
-    row.append(element('h3', member.role === 'brain' ? '大脑' : member.role === 'reviewer' ? '初审端' : member.workerId === 'default' ? '执行员' : '执行员 · ' + member.workerId),
-      element('p', member.responsibilities), element('span', member.message, 'badge ' + (member.state === 'ready' ? '' : 'warning')));
+    const activities = work.filter(w => w.connection.binding === member.binding), current = activities[0];
+    const connection = project.connections?.find(c => c.binding === member.binding);
+    const memberState = member.state === 'ready' ? 'joined' : member.state;
+    const row = element('article', undefined, 'team-member ' + statusTone(current?.phase || memberState) + (current?.claimed ? ' is-working' : ''));
+    row.append(element('h3', member.role === 'brain' ? '大脑' : member.role === 'reviewer' ? '小脑初审' : member.workerId === 'default' ? '执行员' : '执行员 · ' + member.workerId),
+      element('p', member.responsibilities));
+    const invite = connection?.rebindInvitation;
+    if ((!current || member.state !== 'ready') && !(connection?.handoverPending && invite?.status === 'claimed')) {
+      row.append(element('span', member.message, 'badge ' + statusTone(memberState)));
+    }
+    for (const w of activities) row.append(element('span', [w.label, w.subject].filter(Boolean).join(' · '), 'work-status ' + statusTone(w.phase)));
+    if (invite && ['pending','claimed'].includes(invite.status)) {
+      const status = rebindStatus(invite);
+      row.append(element('span', status.text, 'work-status ' + status.tone));
+    }
     if (member.connected) row.append(element('small', '沿用当前会话' + (member.provider ? ' · ' + member.provider : ''), 'subtle'));
     if (team.managed && !member.connected && !blocked) {
       const invite = element('button', '复制加入邀请'); invite.type = 'button';
@@ -154,7 +178,6 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     }
     if (member.connected && !blocked) {
       const actions = element('div', undefined, 'goal-actions');
-      const connection = project.connections?.find(c => c.binding === member.binding);
       for (const [action, label] of [['rebind-invite', '改绑'], ['detach', '解绑'], ...(connection?.rebindInvitation && ['pending', 'claimed'].includes(connection.rebindInvitation.status) ? [['rebind-cancel', '取消改绑邀请']] : [])]) {
         const button = element('button', label); button.type = 'button';
         button.onclick = () => onMemberAction(action, member.binding, connection?.rebindInvitation?.id); actions.append(button);

@@ -1,5 +1,5 @@
 'use strict';
-const {bindingKey}=require('./bindings.cjs');
+const {bindingKey,restoreStandby}=require('./bindings.cjs');
 
 const path=require('node:path');
 const {assertRoleProvider}=require('./platforms.cjs');
@@ -28,7 +28,7 @@ class Wake {
     return this.adapter;
   }
   send(adapter,binding,message,timeoutMs=this.sendTimeoutMs) {
-    if(!['opencode','codearts','dsh'].includes(binding.provider))return hostCall.send(adapter,binding,message,timeoutMs);
+    if(!['opencode','codearts','antigravity','dsh'].includes(binding.provider))return hostCall.send(adapter,binding,message,timeoutMs);
     // These adapters perform async reads before delivery. Recheck the binding
     // and pending notice after those reads as well.
     const expected=JSON.stringify(binding);
@@ -57,9 +57,10 @@ class Wake {
     if (sessionId && sessionId !== input.threadId) throw Error('Wake thread differs from connected session');
     if (provider === 'mimo' && (typeof input.model !== 'string' || !/^[^\s/]+\/[^\s]+$/.test(input.model))) throw Error('MiMo requires explicit provider/model');
     if (['qoder','opencode','codearts'].includes(provider) && input.model !== undefined && (typeof input.model !== 'string' || !/^[^\s/]+\/\S+$/.test(input.model))) throw Error(provider + ' model must be provider/model; omit it to preserve the session model');
+    if (provider === 'antigravity' && input.model !== undefined) throw Error('Antigravity wake preserves the session model; omit --model');
     if (provider === 'dsh' && input.model !== undefined) throw Error('DSH wake preserves the session model; omit --model');
     if (provider==='qoder' && input.descriptorPath!==undefined && (typeof input.descriptorPath!=='string' || !path.isAbsolute(input.descriptorPath) || path.basename(input.descriptorPath)!=='task-dispatch-bridge.json')) throw Error('Invalid Qoder bridge descriptor path');
-    return {provider,threadId:input.threadId,...(provider==='qoder'&&input.descriptorPath?{descriptorPath:path.resolve(input.descriptorPath)}:{}),...(input.turnId ? {turnId:input.turnId} : {}),...(input.model ? {model:input.model} : {}),...(['qoder','opencode','codearts','dsh'].includes(provider) ? {workspace} : {})};
+    return {provider,threadId:input.threadId,...(provider==='qoder'&&input.descriptorPath?{descriptorPath:path.resolve(input.descriptorPath)}:{}),...(input.turnId ? {turnId:input.turnId} : {}),...(input.model ? {model:input.model} : {}),...(['qoder','opencode','codearts','antigravity','dsh'].includes(provider) ? {workspace} : {})};
   }
   candidate(identity, input) {
     const b = this.desktop.assertBinding(identity), p = this.store.state.projects[identity.projectId];
@@ -105,7 +106,10 @@ class Wake {
       });
       return {job,...(job.kind==='planning'?{parked:false,needsAttention:!!this.store.state.projects[identity.projectId].planning.needsAttention}:{})};
     }
-    if (!b.armed) this.store.change(s=>{const q=s.projects[identity.projectId].bindings[bindingKey(identity)];q.armed=true;q.armedAt=new Date().toISOString();});
+    if (this.desktop.d.pendingSettlements.size) return {parked:false,...this.desktop.nextStep(identity)};
+    const project = this.store.state.projects[identity.projectId];
+    const parked = (b.armed && !b.continuationError && !project.paused) || this.store.change(s => restoreStandby(s.projects[identity.projectId], bindingKey(identity), identity.clientId));
+    if (!parked) return {parked:false,nextAction:'attention',nextInstruction:'当前会话尚未就绪。核对原任务的领取状态、项目暂停状态和续接配置。'};
     return {parked:true,planningBlock:this.store.state.projects[identity.projectId].planning?.resolution||null,message:'End this model turn. The service will notify this thread when work arrives. Do not poll or call wait.'};
   }
   tick() {
@@ -146,6 +150,7 @@ class Wake {
         finally { if(this.desktop.d.reviewerChecks?.get(p.id)===reviewer.clientId)this.desktop.d.reviewerChecks.delete(p.id); }
       }
       if(require('./startup.cjs').waiting(p))continue;
+      if(p.resumeWake) await require('./resume-wake.cjs').deliver(this,p.id);
       require('./planning.cjs').reconcile(this.store,p.id);
       if(require('./stage-review.cjs').job(this.store.state.projects[p.id]))await this.batchNotice(p.id);
       else if(require('./scope-recovery.cjs').job(this.store.state.projects[p.id]))await this.scopeNotice(p.id);
@@ -197,7 +202,7 @@ class Wake {
           const attemptedAt=new Date().toISOString();
           setFollowup({status:'sending',lastAttemptAt:attemptedAt,attempts:(followup.attempts||1)+1,error:null});
           try{
-            await this.send(adapter,b.wake,`[${followup.marker}] task-dispatch 的任务 ${t.id} 已通知但仍未领取。请立即使用本会话已有凭据执行 desktop-client claim，核对 attemptId 后继续处理并 submit；之后 park。不要只回复文字或重复启动 wait。`,this.sendTimeoutMs);
+            await this.send(adapter,b.wake,`[${followup.marker}] task-dispatch 的任务 ${t.id} 已通知但仍未领取。请立即使用本会话已有凭据执行 desktop-client claim，核对 attemptId 后继续处理并 submit，按回执继续。不要只回复文字或重复启动 wait。`,this.sendTimeoutMs);
             // The grace anchor stays on the first accepted send; resends never move it.
             setFollowup({status:'sent',at:followup.at||attemptedAt,lastAttemptAt:attemptedAt,error:null});update({claimStatus:'reminded',error:null});
           }catch(e){const repair=await this.repair(adapter,e,{projectId:p.id,taskId:t.id,reminder:true});setFollowup(sendFailure(e,repair));}
@@ -218,10 +223,10 @@ class Wake {
         update({status:'sending',marker,at:new Date().toISOString(),error:null});
         try {
           // [AI-added] 2026-09-14 22:59
-          if((b.wake.provider)==='codex')await this.send(adapter,b.wake,`[${marker}] task-dispatch 有待处理任务。项目 ${p.id}，任务 ${t.id}，角色 ${r.role}。请用本会话已有凭据执行 desktop-client claim 领取正式任务，处理并 submit；之后 park，无任务时结束回合。不要轮询、调用 wait 或直接读取 state.json。通知不等于任务已领取，先核对 claim 返回的 attemptId。`,this.sendTimeoutMs);
+          if((b.wake.provider)==='codex')await this.send(adapter,b.wake,`[${marker}] task-dispatch 有待处理任务。项目 ${p.id}，任务 ${t.id}，角色 ${r.role}。请用本会话已有凭据执行 desktop-client claim 领取正式任务，处理并 submit，按回执继续。parked:true 时结束回合。不要轮询、调用 wait 或直接读取 state.json。通知不等于任务已领取，先核对 claim 返回的 attemptId。`,this.sendTimeoutMs);
           else
           // [AI-added] 2026-09-14 22:06
-          await this.send(adapter,b.wake,`[${marker}] task-dispatch 有待处理任务。项目 ${p.id}，任务 ${t.id}，角色 ${r.role}。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 desktop-client claim 领取正式任务；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。处理并 submit；之后 park，无任务时结束回合。不要轮询、调用 wait 或直接读取 state.json。通知不等于任务已领取，先核对 claim 返回的 attemptId。`,this.sendTimeoutMs);
+          await this.send(adapter,b.wake,`[${marker}] task-dispatch 有待处理任务。项目 ${p.id}，任务 ${t.id}，角色 ${r.role}。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 desktop-client claim 领取正式任务；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。处理并 submit，按回执继续。parked:true 时结束回合。不要轮询、调用 wait 或直接读取 state.json。通知不等于任务已领取，先核对 claim 返回的 attemptId。`,this.sendTimeoutMs);
           update({status:'sent',error:null});
         } catch(e){const repair=await this.repair(adapter,e,{projectId:p.id,taskId:t.id});update(sendFailure(e,repair));}
       }
@@ -260,9 +265,10 @@ class Wake {
     if(this.stopped||current.paused||current.completedAt||current.planning?.id!==q.id||current.planning.state!=='pending'||!current.bindings?.brain?.armed||JSON.stringify(current.bindings.brain.wake)!==JSON.stringify(b.wake)||Object.values(current.tasks).some(t=>['running','reviewing','uncertain'].includes(t.state)))return;
     update({status:'sending',marker,at:new Date().toISOString()});
     try{
-      const obligation=q.kind==='initial'?'用户已在 Web 管理端确认开始，现有初始规划待办':'验收后尚有阶段收尾待办';
-      if (p.goals) {
-        await this.send(adapter,b.wake,`[${marker}] 项目 ${projectId} ${obligation}，所属目标 ${q.goalId}。使用已有凭据实际 claim，按正式 planning 完成 stage-register、finish-goal 或 closeout（记录阻塞），随后 resume。沿用现有成员与开始授权；空队列保留待命。`,this.sendTimeoutMs);
+      const obligation=q.resetTaskIds?.length?'Web 重置后需重新登记阶段':q.kind==='initial'?'用户已在 Web 管理端确认开始，现有初始规划待办':'验收后尚有阶段收尾待办';
+      if (p.goals || q.resetTaskIds?.length) {
+        const target = q.goalId ? '，所属目标 ' + q.goalId : '';
+        await this.send(adapter,b.wake,`[${marker}] 项目 ${projectId} ${obligation}${target}。使用已有凭据实际 claim，按正式 planning 回执办理。沿用现有成员与开始授权；空队列保留待命。`,this.sendTimeoutMs);
         update({status:'sent',error:null}); return;
       }
       // [AI-added] 2026-09-14 22:59

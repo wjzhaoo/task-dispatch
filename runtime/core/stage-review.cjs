@@ -3,6 +3,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const {id,sha,atomic,read,StorageWriteError}=require('./storage.cjs');
 const snap=require('./snapshot.cjs'),budgets=require('./attempts.cjs');
+const {restoreStandby}=require('./bindings.cjs');
 const {name,nonempty,parseResult,READ_ONLY_REVIEW_RULES}=require('./contracts.cjs');
 const digest=v=>sha(JSON.stringify(v));
 const ended=b=>['completed','reset'].includes(b.state);
@@ -53,9 +54,10 @@ function register(desktop,identity,input){
  desktop.store.change(s=>{const q=s.projects[p.id];q.reviewStages||={};q.reviewStages[b.id]=b;for(const m of members){q.tasks[m.taskId].roundId=b.id;q.tasks[m.taskId].stageId=b.stageId;}
   if(previous)q.reviewStages[previous.id].nextRoundId=b.id;
   if(q.planning){q.planningHistory||=[];q.planningHistory.push({...q.planning,state:'planned',resolvedAt:b.createdAt,resolution:{outcome:'planned',roundId:b.id,summary:input.milestone}});delete q.planning;}
+  restoreStandby(q,'brain',identity.clientId);
   desktop.store.event(s,'stage_registered',{projectId:p.id,roundId:b.id,stageId:b.stageId,members:[...ids]});});
  if(p.planning)require('./brain-activities.cjs').autoEnd(desktop,identity,'planning:'+p.planning.id);
- d.tick();return {ok:true,roundId:b.id,stageId:b.stageId};
+ d.tick();return {ok:true,roundId:b.id,stageId:b.stageId,...desktop.settlementStep(identity)};
 }
 function reviseContract(p,t,reason){const b=p.reviewStages[t.roundId],m=b.members.find(m=>m.taskId===t.id);b.amendments||=[];b.amendments.push({taskId:t.id,reason,previousContract:m.contract,at:new Date().toISOString()});m.contract=structuredClone(contract(p,t));m.contractHash=digest(m.contract);b.contractHash=digest({previous:b.contractHash,members:b.members,amendments:b.amendments});}
 function assertContracts(p,b){

@@ -6,6 +6,27 @@ const fs = require('node:fs');
 const path = require('node:path');
 const usage = require('../runtime/core/codex-usage.cjs');
 const { CodexWake } = require('../runtime/adapters/codex-wake.cjs');
+const {discoverToolsPipe} = require('../scripts/probe-codex-desktop.cjs');
+
+test('Codex prefers the dedicated app tools pipe and falls back only to compatible legacy pipes', async () => {
+  const names = ['codex-browser-use-old','unrelated','codex-app-tools-new'];
+  const complete = {result:{tools:['read_thread','send_message_to_thread'].map(name => ({namespace:'codex_app',name}))}};
+  const calls = [];
+  let preferred = complete;
+  const options = {list:async () => names, rpcImpl:async (pipe, request) => {
+    assert.equal(request.method,'tools/list');
+    const name = path.win32.basename(pipe);
+    calls.push(name);
+    return name === 'codex-app-tools-new' ? preferred : complete;
+  }};
+  assert.match(await discoverToolsPipe(options),/app-tools-new$/);
+  assert.deepEqual(calls,['codex-app-tools-new']);
+  calls.length = 0;
+  preferred = {error:{message:'No handler registered for method: tools/list'}};
+  assert.match(await discoverToolsPipe(options),/browser-use-old$/);
+  assert.deepEqual(calls,['codex-app-tools-new','codex-browser-use-old']);
+  await assert.rejects(discoverToolsPipe({...options,rpcImpl:async () => ({result:{tools:[{namespace:'codex_app',name:'read_thread'}]}})}),/Compatible Codex Desktop tools pipe unavailable/);
+});
 
 test('Codex Desktop calls identify the caller source required by the current host schema', async () => {
   const calls = [];
@@ -17,9 +38,11 @@ test('Codex Desktop calls identify the caller source required by the current hos
   }});
   wake.pipe = 'fixture-pipe';
   const binding = {threadId:'real-thread',turnId:'real-turn'};
+  assert.deepEqual(await wake.verify(binding), {ok:true});
   assert.deepEqual(await wake.read(binding), {ok:true});
   assert.deepEqual(await wake.send(binding, 'fixture prompt'), {ok:true});
-  assert.deepEqual(calls.map(c => c.params.tool), ['read_thread','send_message_to_thread']);
+  assert.deepEqual(calls.map(c => c.params.tool), ['read_thread','read_thread','send_message_to_thread']);
+  assert.deepEqual(calls.slice(0,2).map(c => c.params.arguments.turnLimit), [1,10]);
   for (const call of calls) {
     assert.equal(call.params.threadId, binding.threadId);
     assert.equal(call.params.turnId, binding.turnId);

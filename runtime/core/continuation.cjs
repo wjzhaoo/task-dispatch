@@ -24,7 +24,7 @@ async function prepare(wake, { role, workspace, sessionId }, input, binding = {}
   let turnId = input.turnId;
   if (provider === 'codex' && !turnId) turnId = await hostCall.bounded('Resolve Codex turn', () => adapter.resolveTurn?.(sessionId, workspace), wake.readTimeoutMs);
   if (provider === 'codex' && !turnId) throw Error('Codex 缺少真实 turnId；请执行 connect 或 resume --turn-id <真实当前回合 ID>。');
-  const candidate = { provider, threadId:sessionId,...(provider==='qoder'&&input.qoderDescriptorPath?{descriptorPath:input.qoderDescriptorPath}:{}), ...(turnId ? {turnId} : {}), ...(['qoder','opencode','codearts','dsh'].includes(provider) ? {workspace} : {}) };
+  const candidate = { provider, threadId:sessionId,...(provider==='qoder'&&input.qoderDescriptorPath?{descriptorPath:input.qoderDescriptorPath}:{}), ...(turnId ? {turnId} : {}), ...(['qoder','opencode','codearts','antigravity','dsh'].includes(provider) ? {workspace} : {}) };
   const info = await wake.verify(candidate, workspace);
   const model = input.model || (provider === 'mimo' ? info.model : undefined);
   if (provider === 'mimo' && !model) throw Error('MiMo 会话缺少模型信息；请补充 --model <已确认 provider/model>。');

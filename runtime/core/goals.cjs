@@ -1,6 +1,7 @@
 'use strict';
 const { id } = require('./storage.cjs');
 const { terminal } = require('./task-state.cjs');
+const { restoreStandby } = require('./bindings.cjs');
 const at = () => new Date().toISOString();
 const ended = goal => ['completed', 'cancelled'].includes(goal.state);
 const current = project => project.goals?.[project.activeGoalId] || null;
@@ -102,7 +103,7 @@ function finish(desktop, identity, input) {
   if (identity.role !== 'brain') throw Error('Only brain can finish a goal');
   const d = desktop.d, p = d.store.state.projects[identity.projectId], goalId = input.goalId || p.activeGoalId, goal = p.goals?.[goalId];
   if (!goal) throw Error('目标不存在');
-  if (goal.state === 'completed') return { ok: true, duplicate: true, goalId, ...desktop.nextStep(identity) };
+  if (goal.state === 'completed') return { ok: true, duplicate: true, goalId, ...desktop.settlementStep(identity) };
   if (p.activeGoalId !== goalId) throw Error('只能完成当前活动目标');
   if (typeof input.summary !== 'string' || !input.summary.trim() || input.summary.length > 2000) throw Error('请提供目标完成与验收摘要（最多 2000 字符）');
   const tasks = Object.values(p.tasks).filter(task => task.goalId === goalId), stages = require('./stage-review.cjs');
@@ -119,11 +120,12 @@ function finish(desktop, identity, input) {
       q.planningHistory.push({ ...q.planning, state: 'completed', resolvedAt: now, resolution: { outcome: 'completed', summary: value.summary, goalId } });
       delete q.planning;
     }
+    restoreStandby(q, 'brain', identity.clientId);
     d.store.event(s, 'goal_completed', { projectId: p.id, goalId, summary: value.summary });
   });
   if (planningId) require('./brain-activities.cjs').autoEnd(desktop, identity, 'planning:' + planningId);
   d.tick();
-  return { ok: true, goalId, ...desktop.nextStep(identity) };
+  return { ok: true, goalId, ...desktop.settlementStep(identity) };
 }
 
 function assertTeamIdle(dispatcher, p) {

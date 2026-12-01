@@ -3,6 +3,31 @@
 const path = require('node:path');
 const { atomic, id } = require('./storage.cjs');
 const { DEFAULT_LIMIT, taskFields } = require('./attempts.cjs');
+const { bindingKey, restoreStandby } = require('./bindings.cjs');
+
+// Older services cleared standby on reset or required another park after finish-goal.
+function recoverStandby(store, project) {
+  if (project.archivedAt || project.completedAt || project.paused || project.startup?.state !== 'started') return;
+  const idle = Object.entries(project.bindings || {}).filter(([key, b]) =>
+    b.wake && b.armed === false && !b.continuationError && !project.handovers?.[key]);
+  if (!idle.length) return;
+  const boundaries = ['goal_completed', 'reset_task', 'archive_project', 'restore_project', 'project_completed', 'project_reopened'];
+  const last = store.state.events.findLast(e => e.projectId === project.id && boundaries.includes(e.type));
+  let eligible;
+  if (last?.type === 'reset_task' && last.resetId) {
+    const tasks = Object.values(project.tasks).filter(t => t.lastResetId === last.resetId && (!project.goals || t.goalId === project.activeGoalId));
+    if (!tasks.length) return;
+    const members = new Set(['brain', 'reviewer', ...tasks.map(t => bindingKey({ role: 'worker', workerId: t.currentWorkerId }))]);
+    eligible = idle.filter(([key]) => members.has(key));
+  } else if (last?.type === 'goal_completed' && !project.activeGoalId && project.goals?.[last.goalId]?.state === 'completed') {
+    const attempts = Object.values(project.tasks).filter(t => t.goalId === last.goalId).flatMap(t => t.attempts);
+    for (const stage of Object.values(project.reviewStages || {})) if (stage.goalId === last.goalId && stage.attempt) attempts.push(stage.attempt);
+    eligible = idle.filter(([key, b]) => attempts.some(a => a.settled && a.claimedBy === b.clientId && bindingKey(a) === key));
+  } else return;
+  if (eligible.length) store.change(s => {
+    for (const [key, b] of eligible) restoreStandby(s.projects[project.id], key, b.clientId);
+  });
+}
 function descendants(p, taskId) {
   const found = new Set([taskId]);
   for (let changed = true; changed;) {
@@ -77,7 +102,13 @@ function apply(admin, input) {
           state: 'ready', attempts: [], repairs: 0, sessions: {}, findings: [], resetCount: (old.resetCount || 0) + 1, lastResetId: resetId, resetAt: at };
       }
       const targets = new Set(affected);
-      if (q.planning && (q.planning.acceptedTaskIds || []).some(k => targets.has(k))) delete q.planning;
+      if (q.planning && [...(q.planning.acceptedTaskIds || []), ...(q.planning.resetTaskIds || [])].some(k => targets.has(k))) {
+        for (const activity of Object.values(q.brainActivities || {})) if (!activity.settledAt && activity.source === 'planning:' + q.planning.id) {
+          activity.settled = true; activity.settledAt = at;
+          store.event(s, 'brain_activity_ended', {projectId: p.id, activityId: activity.id});
+        }
+        delete q.planning;
+      }
       q.planningHistory = (q.planningHistory || []).map(h => ({ ...h, acceptedTaskIds: (h.acceptedTaskIds || []).filter(k => !targets.has(k)) })).filter(h => h.acceptedTaskIds.length);
       delete q.completedAt; q.paused = true;
       if (q.goals) {
@@ -86,12 +117,15 @@ function apply(admin, input) {
         q.activeGoalId = goal.id; q.goalQueue = q.goalQueue.filter(key => key !== goal.id);
         q.startup = { ...q.startup, state: 'started', goalId: goal.id };
       }
-      for (const b of Object.values(q.bindings || {})) { b.armed = false; delete b.armedAt; }
     }
     store.event(s, input.action.replaceAll('-', '_'), { projectId: p.id, taskId: input.taskId, reason: input.reason, summary: `${input.reason}；影响任务：${affected.join(', ') || '无'}`, affectedTasks: affected, ...(input.action === 'reset-task' ? { resetId } : {}) });
   });
   if (input.action === 'delete-project') d.reviewerPresence?.delete(p.id);
-  if(['reset-task','delete-project'].includes(input.action))for(const [key,entry] of d.pendingSettlements)if(entry.kind==='batch'&&entry.projectId===p.id&&batches.some(b=>b.id===entry.roundId))d.pendingSettlements.delete(key);
+  if (input.action === 'reset-task' || input.action === 'delete-project') {
+    for (const [key, entry] of d.pendingSettlements) {
+      if (entry.projectId === p.id && (input.action === 'delete-project' || affected.includes(entry.taskId) || batches.some(b => b.id === entry.roundId))) d.pendingSettlements.delete(key);
+    }
+  }
   return { message: view.message, affectedTasks: affected, ...(input.action === 'reset-task' ? { resetId, paused: true, maxAttempts: DEFAULT_LIMIT } : {}) };
 }
-module.exports = { preview, apply, descendants };
+module.exports = { preview, apply, descendants, recoverStandby };

@@ -17,7 +17,7 @@ const source = path.join(root, 'skills/task-dispatch/SKILL.md');
 // [AI-added] 2026-09-14 17:19
 fs.writeFileSync(source, '---\nname: task-dispatch\ndescription: verification fixture\n---\n\nversion one');
 const options = { platforms: Object.keys(PLATFORMS), home, root };
-assert.deepEqual(Object.keys(PLATFORMS), ['codex', 'mimo', 'qoder', 'qodercn', 'opencode']);
+assert.deepEqual(Object.keys(PLATFORMS), ['codex', 'mimo', 'qoder', 'qodercn', 'opencode', 'antigravity']);
 install({ ...options, dryRun: true });
 assert.equal(fs.existsSync(home), false);
 install(options);
@@ -78,9 +78,9 @@ assert.equal(runtimeLink.data,undefined);
 assert.ok(install({ platforms: ['qoder'], home: qoderHome }).every(p => p.writes.length === 0));
 for (const [index, content] of ['# no frontmatter', '---\nname: task-dispatch\n---\n', '---\ndescription: fixture\n---\n'].entries()) {
   fs.writeFileSync(path.join(invalidRoot, 'skills/task-dispatch/SKILL.md'), content);
-  for (const platform of ['qoder', 'qodercn', 'opencode']) {
+  for (const platform of ['qoder', 'qodercn', 'opencode', 'antigravity']) {
     const invalidHome = path.join(temp, `invalid-${platform}-${index}`);
-    assert.throws(() => install({ platforms: [platform], home: invalidHome, root: invalidRoot }), /(?:Qoder|OpenCode).*YAML frontmatter/);
+    assert.throws(() => install({ platforms: [platform], home: invalidHome, root: invalidRoot }), /(?:Qoder|OpenCode|Antigravity).*YAML frontmatter/);
     assert.equal(fs.existsSync(invalidHome), false);
   }
 }
@@ -97,3 +97,35 @@ assert.ok(install({ platforms: ['opencode'], home: opencodeHome }).every(p => p.
 fs.writeFileSync(path.join(opencodeTarget, 'SKILL.md'), 'user edits');
 assert.throws(() => install({ platforms: ['opencode'], home: opencodeHome }), /Local file conflict/);
 console.log('PASS: OpenCode installation, runtime link, no configuration edits, repeat install and conflict preservation.');
+const antigravityHome = path.join(temp, '反重力安装');
+const antiOptions = {platforms:['antigravity'], home:antigravityHome};
+const [anti] = install(antiOptions);
+assert.equal(anti.target, path.join(antigravityHome,'.gemini/config/skills/task-dispatch'));
+assert.ok(fs.existsSync(path.join(anti.target,'references/antigravity.md')));
+const manifestPath = path.join(antigravityHome,'.gemini/config/sidecars/task-dispatch/sidecar.json');
+const manifest = JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+assert.equal(manifest.command, process.execPath);
+assert.deepEqual(manifest.args, [require.resolve('../runtime/adapters/antigravity-sidecar.cjs')]);
+assert.equal(install(antiOptions)[0].writes.length, 0);
+const antiConfig = path.join(antigravityHome,'.gemini/config/config.json');
+assert.equal(fs.existsSync(antiConfig),false);
+install({...antiOptions, enableSidecar:true, dryRun:true});
+assert.equal(fs.existsSync(antiConfig),false);
+install({...antiOptions, enableSidecar:true});
+assert.deepEqual(JSON.parse(fs.readFileSync(antiConfig)), {sidecars:{'task-dispatch':{enabled:true}}});
+const settings = {plugins:{中文:true},sidecars:{other:{enabled:false},'task-dispatch':{projectId:'existing',enabled:false}}};
+fs.writeFileSync(antiConfig,'\uFEFF' + JSON.stringify(settings,null,2).replaceAll('\n','\r\n'));
+install({...antiOptions, enableSidecar:true});
+const activated = fs.readFileSync(antiConfig,'utf8');
+settings.sidecars['task-dispatch'].enabled = true;
+assert.ok(activated.startsWith('\uFEFF') && activated.includes('\r\n'));
+assert.deepEqual(JSON.parse(activated.slice(1)),settings);
+install({...antiOptions, enableSidecar:true});
+assert.equal(fs.readFileSync(antiConfig,'utf8'),activated);
+fs.writeFileSync(antiConfig,'{invalid');
+assert.throws(() => install({...antiOptions,enableSidecar:true}),/Invalid Antigravity config/);
+assert.equal(fs.readFileSync(antiConfig,'utf8'),'{invalid');
+fs.writeFileSync(manifestPath, 'local edit');
+assert.throws(() => install(antiOptions), /Local file conflict/);
+assert.equal(fs.readFileSync(manifestPath,'utf8'), 'local edit');
+console.log('PASS: Antigravity skill and sidecar installation, repeat install and conflict preservation.');

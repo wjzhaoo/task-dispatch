@@ -17,15 +17,32 @@ function rpc(pipe, message, timeoutMs = 2500) {
     });
   });
 }
-async function main() {
-  const paths = (await fs.promises.readdir('\\\\.\\pipe\\')).filter(name=>name.toLowerCase().includes('codex-browser-use-')).map(name=>'\\\\.\\pipe\\'+name);
-  for (const pipe of paths) {
+const PIPE_ROOT = '\\\\.\\pipe\\';
+async function discoverToolsPipe({rpcImpl = rpc, list = fs.promises.readdir, report = () => {}} = {}) {
+  let names;
+  try { names = await list(PIPE_ROOT); }
+  catch (e) { throw Error('Codex Desktop pipe namespace unreadable: ' + e.message); }
+  const required = ['read_thread','send_message_to_thread'];
+  for (const prefix of ['codex-app-tools-', 'codex-browser-use-']) {
+    const candidates = names.filter(name => name.toLowerCase().startsWith(prefix));
+    if (!candidates.length) continue;
     try {
-      const result = await rpc(pipe,{id:1,jsonrpc:'2.0',method:'tools/list',params:{threadStartKind:'all'}});
-      const tools = result.result?.tools;
-      console.log(JSON.stringify({pipe,tools:tools?.filter(t=>/send_message_to_thread|read_thread/.test(t.name)),error:result.error}));
-    } catch(e) { console.log(JSON.stringify({pipe,error:e.message})); }
+      // A stale pipe should not consume the entire verification timeout.
+      return await Promise.any(candidates.map(async name => {
+        const pipe = PIPE_ROOT + name;
+        const result = await rpcImpl(pipe,{id:1,jsonrpc:'2.0',method:'tools/list',params:{threadStartKind:'all'}});
+        const compatible = required.every(tool => result.result?.tools?.some(t => t.namespace === 'codex_app' && t.name === tool));
+        report({pipe, compatible, error:result.error?.message});
+        if (!compatible) throw Error('Incompatible Codex Desktop tools');
+        return pipe;
+      }));
+    } catch {}
   }
+  throw Error('Compatible Codex Desktop tools pipe unavailable (codex-app-tools / legacy codex-browser-use)');
+}
+async function main() {
+  const pipe = await discoverToolsPipe({report: result => console.log(JSON.stringify(result))});
+  console.log(JSON.stringify({selected:pipe}));
 }
 if(require.main===module)main().catch(e=>{console.error(e.message);process.exitCode=1;});
-module.exports={rpc};
+module.exports={rpc,discoverToolsPipe};

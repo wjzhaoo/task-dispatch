@@ -1,9 +1,5 @@
 'use strict';
-const fs = require('node:fs');
-const { rpc } = require('../../scripts/probe-codex-desktop.cjs');
-// Enumerate the pipe namespace directly without starting a shell process.
-const PIPE_ROOT = '\\\\.\\pipe\\';
-const PIPE_MARKER = 'codex-browser-use-';
+const { rpc, discoverToolsPipe } = require('../../scripts/probe-codex-desktop.cjs');
 class CodexWake {
   constructor({ rpcImpl = rpc } = {}) { this.rpc = rpcImpl; this.pipe = null; this.discovery = null; }
   async resolveTurn(threadId, workspace, sessionRoot) {
@@ -29,18 +25,8 @@ class CodexWake {
   }
   async enumerate() {
     if (process.platform !== 'win32') throw Error('Codex wake currently supports Windows only');
-    let names;
-    try { names = await fs.promises.readdir(PIPE_ROOT); }
-    catch (e) { throw Error('Codex Desktop pipe namespace unreadable: ' + e.message); }
-    for (const name of names) {
-      if (!name.toLowerCase().includes(PIPE_MARKER)) continue;
-      const pipe = PIPE_ROOT + name;
-      try {
-        const r = await this.rpc(pipe,{id:1,jsonrpc:'2.0',method:'tools/list',params:{threadStartKind:'all'}});
-        if (['read_thread','send_message_to_thread'].every(n=>r.result?.tools?.some(t=>t.namespace==='codex_app'&&t.name===n))) return this.pipe=pipe;
-      } catch {}
-    }
-    throw Error('Compatible Codex Desktop tools pipe unavailable');
+    this.pipe = await discoverToolsPipe({rpcImpl:this.rpc});
+    return this.pipe;
   }
   async call(binding, tool, args) {
     try {
@@ -50,7 +36,8 @@ class CodexWake {
       return JSON.parse(text);
     } catch(e) { this.pipe=null; throw e; }
   }
-  read(binding) { return this.call(binding,'read_thread',{threadId:binding.threadId,turnLimit:10}); }
+  read(binding, turnLimit = 10) { return this.call(binding,'read_thread',{threadId:binding.threadId,turnLimit}); }
+  verify(binding) { return this.read(binding, 1); }
   send(binding,prompt) { return this.call(binding,'send_message_to_thread',{threadId:binding.threadId,prompt}); }
 }
 module.exports={CodexWake};

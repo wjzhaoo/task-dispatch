@@ -1,9 +1,56 @@
 // Stage-aware task presentation. Does not change scheduling or task state.
 const terminal = task => ['accepted', 'resolved'].includes(task.state);
 const stateLabels = { ready:'待执行', running:'执行中', review_ready:'待初审', reviewing:'初审中', accepted:'已验收', resolved:'已由后续任务解决', blocked:'阻塞', uncertain:'需核实' };
+const tones = {
+  ready:'queue', queued:'queue', unclaimed:'queue', prepared:'queue', waiting:'queue', collecting:'queue',
+  running:'run', active:'run', busy:'run', sending:'run', started:'run', claimed:'run',
+  review_ready:'review-wait', reviewing:'review', preparing:'review-wait', final:'final', planning:'final', other:'final', troubleshooting:'warn',
+  accepted:'good', passed:'good', held:'good', completed:'good', settled:'good', joined:'good', recent:'good', sent:'good',
+  resolved:'teal', armed:'teal', listening:'teal', wait:'teal',
+  paused:'warn', pending:'warn', configuring:'warn', repair:'warn', uncertain:'warn', not_parked:'warn', stale:'warn',
+  blocked:'error', unreachable:'error', error:'error', failed:'error', stalled:'error'
+};
+export const statusTone = state => 'tone-' + (Object.hasOwn(tones, state) ? tones[state] : 'neutral');
+
+export function endpointName(connection) {
+  const role = connection.role === 'worker' ? '执行员 ' + (connection.workerId || 'default')
+    : connection.role === 'reviewer' ? '小脑初审' : '大脑';
+  return [connection.provider?.toUpperCase(), role].filter(Boolean).join(' · ');
+}
+
+// The monitor reports dispatched attempts before a member claims them. Host activity
+// and standby authorization alone do not establish ownership of a task.
+function currentWork(project, tasks, rounds) {
+  const byAttempt = new Map(rounds.filter(r => r.attempt && !r.attempt.settled).map(r => [r.attempt.id, r]));
+  const items = [];
+  for (const c of project.connections || []) {
+    for (const active of c.active || []) {
+      const round = c.role === 'brain' && byAttempt.get(active.attemptId), task = tasks.get(active.taskId);
+      const preparing = round?.state === 'preparing', blocked = round?.state === 'blocked';
+      const claimed = !!active.claimed && !preparing && !blocked;
+      const phase = blocked ? 'blocked' : preparing ? 'preparing' : !claimed ? 'unclaimed'
+        : c.role === 'worker' ? 'running' : c.role === 'reviewer' ? 'reviewing' : 'final';
+      const label = ({ blocked:'终审受阻', preparing:'准备终审', unclaimed:'待领取', running:'执行中', reviewing:'初审中', final:'终审中' })[phase];
+      const ids = round ? (round.reviewTaskIds || round.members.map(m => m.taskId)).filter(id => tasks.get(id)?.stageId === round.stageId)
+        : task ? [task.id] : [];
+      items.push({ connection:c, phase, label, claimed, taskIds:ids, stageId:round?.stageId,
+        subject:round ? `${round.stageId} · ${round.milestone || round.id}` : task ? `${task.id} · ${task.title}` : active.taskId });
+    }
+    if (c.role !== 'brain') continue;
+    for (const a of project.usage?.activityGroups || []) {
+      if (a.endedAt || !c.clientId || a.clientId !== c.clientId) continue;
+      const task = a.kind === 'troubleshooting' && (project.tasks || []).find(t => t.attention?.id && a.source === 'attention:' + t.attention.id);
+      items.push({ connection:c, phase:a.kind, claimed:true, label:({ planning:'规划中', troubleshooting:'排障中' })[a.kind] || '处理中',
+        taskIds:task ? [task.id] : [], subject:task ? `${task.id} · ${task.title}` : '' });
+    }
+  }
+  return items.sort((a, b) => Number(b.claimed) - Number(a.claimed));
+}
+
 export function reviewStatus(round) {
   if (!round) return { key:'draft', text:'需大脑终审 · 未登记阶段' };
   if (round.verdict === 'pass') return { key:'passed', text:'大脑终审通过' };
+  if (round.verdict === 'blocked') return { key:'blocked', text:'大脑终审受阻' };
   if (round.round > 1 && round.state === 'collecting') return { key:'repair', text:'待补修后大脑复审' };
   if (round.state === 'completed') return { key:'repair', text:'大脑退回 · 待补修复审' };
   return { key:round.state, text:({ reviewing:'大脑终审中', ready:'待大脑领取终审', preparing:'准备大脑终审', blocked:'大脑终审受阻' })[round.state] || '需大脑阶段终审' };
@@ -12,6 +59,11 @@ export function reviewStatus(round) {
 export function buildBoard(project = {}) {
   const tasks = project.tasks || [], byId = new Map(tasks.map(t => [t.id, t]));
   const rounds = (project.reviewStages?.rounds || []).filter(r => r.state !== 'reset');
+  const work = currentWork(project, byId, rounds), workByTask = new Map();
+  for (const item of work) for (const id of item.taskIds) {
+    if (!workByTask.has(id)) workByTask.set(id, item);
+  }
+  const inFlight = new Set([...workByTask.keys(), ...tasks.filter(t => ['running','reviewing'].includes(t.state)).map(t => t.id)]);
   const stages = new Map();
   for (const round of rounds) {
     const group = stages.get(round.stageId) || { id:round.stageId, rounds:[], taskIds:new Set() };
@@ -37,7 +89,7 @@ export function buildBoard(project = {}) {
   const layers = [];
   for (const task of tasks) if (!indegree.get(task.id)) (layers[rank.get(task.id)] ||= []).push(task.id);
   const reviews = new Map(tasks.map(t => [t.id, reviewStatus(stages.get(t.stageId)?.latest)]));
-  return { tasks, byId, stages:[...stages.values()], edges, missing, unresolved, layers, reviews,
+  return { tasks, byId, stages:[...stages.values()], edges, missing, unresolved, layers, reviews, work, workByTask, inFlight,
     counts:{ total:tasks.length, accepted:tasks.filter(t => t.state === 'accepted').length,
       resolved:tasks.filter(t => t.state === 'resolved').length, complete:tasks.filter(terminal).length,
       brain:tasks.filter(t => !terminal(t) && stages.has(t.stageId)).length,
@@ -48,7 +100,7 @@ export function matchesTask(task, board, options = {}) {
   const query = (options.query || '').trim().toLocaleLowerCase();
   const text = [task.id, task.title, task.stageId, task.currentWorkerId].join(' ').toLocaleLowerCase();
   return (!query || text.includes(query)) && (!options.goal || task.goalId === options.goal) && (!options.stage || task.stageId === options.stage) &&
-    (options.filter === 'active' ? !terminal(task) : options.filter === 'brain' ? !terminal(task) && board.reviews.get(task.id)?.key !== 'draft' : options.filter === 'attention' ? ['blocked','uncertain'].includes(task.state) : true);
+    (options.filter === 'inflight' ? board.inFlight.has(task.id) : options.filter === 'active' ? !terminal(task) : options.filter === 'brain' ? !terminal(task) && board.reviews.get(task.id)?.key !== 'draft' : options.filter === 'attention' ? ['blocked','uncertain'].includes(task.state) : true);
 }
 
 export const boardMarkup = `
@@ -59,7 +111,7 @@ export const boardMarkup = `
   <input id="task-search" type="search" placeholder="搜索任务、编号或执行员" aria-label="搜索任务">
   <select id="task-goal" aria-label="筛选目标"><option value="">全部目标</option></select>
   <select id="task-stage" aria-label="筛选阶段"><option value="">全部阶段</option></select>
-  <select id="task-filter" aria-label="任务显示范围"><option value="all">全部任务</option><option value="active">未完成任务</option><option value="brain">待大脑终审</option><option value="attention">阻塞与异常</option></select>
+  <select id="task-filter" aria-label="任务显示范围"><option value="all">全部任务</option><option value="inflight">在途任务</option><option value="active">未完成任务</option><option value="brain">待大脑终审</option><option value="attention">阻塞与异常</option></select>
   <button type="button" id="task-clear">清除筛选</button></div>
   <p class="board-help" id="board-help">箭头表示前置任务 → 后续任务。同层无前后依赖，可并行规划；当前项目仍串行执行。</p>
   <div id="board-selection" class="board-help"></div><div id="board-warning" role="status"></div><div id="tasks"></div><div id="task-detail" class="detail-inline" hidden></div></section>`;
@@ -69,11 +121,19 @@ function el(tag, text, cls) {
   if (cls) item.className = cls; return item;
 }
 function pill(text, cls = '') { return el('span', text, 'board-pill ' + cls); }
-function taskState(task) { return task.stageHeld ? '初审通过' : stateLabels[task.state] || task.state; }
+function reviewPill(status) { return pill(status.text, statusTone(status.key === 'reviewing' ? 'final' : status.key)); }
+export function taskStatus(task, work) {
+  if (terminal(task)) return { key:task.state, text:stateLabels[task.state] };
+  if (task.stageHeld) return { key:'held', text:'初审通过' };
+  if (work?.phase === 'unclaimed' && ['running','reviewing'].includes(task.state)) {
+    return { key:'unclaimed', text:task.state === 'reviewing' ? '待小脑领取' : '待执行员领取' };
+  }
+  return { key:task.state, text:stateLabels[task.state] || task.state || '未知' };
+}
 function button(text, action, cls) { const b = el('button', text, cls); b.type = 'button'; b.onclick = action; return b; }
 
-export function renderBoard(root, project, options, actions) {
-  const get = id => root.querySelector('#' + id), board = buildBoard(project);
+export function renderBoard(root, project, options, actions, board = buildBoard(project)) {
+  const get = id => root.querySelector('#' + id);
   const goalSelect = get('task-goal'), savedGoal = goalSelect.value;
   goalSelect.replaceChildren(el('option', '全部目标')); goalSelect.firstChild.value = '';
   for (const goal of project.goals || []) { const option = el('option', goal.title); option.value = goal.id; goalSelect.append(option); }
@@ -97,7 +157,7 @@ export function renderBoard(root, project, options, actions) {
     const r = group.latest, status = reviewStatus(r), item = el('article', undefined, 'board-stage');
     const title = el('div'); title.append(el('strong', r.milestone), el('small', `${group.id} · 第 ${r.round || group.rounds.length} 轮 · ${r.id}`));
     const passed = [...group.taskIds].filter(id => board.byId.get(id)?.stageHeld || terminal(board.byId.get(id))).length;
-    item.append(title, pill(status.text, 'brain ' + status.key), el('span', `累计 ${group.taskIds.size} 项 · 初审通过/已终结 ${passed} 项 · 本轮 ${r.members.length} 项`, 'board-stage-count'));
+    item.append(title, reviewPill(status), el('span', `累计 ${group.taskIds.size} 项 · 初审通过/已终结 ${passed} 项 · 本轮 ${r.members.length} 项`, 'board-stage-count'));
     item.append(button('查看任务', () => actions.stage(group.id), 'board-link'));
     if (r.issues?.length) item.append(el('p', `${r.issues.length} 个终审问题：${r.issues.map(i => i.message).join('；')}`, 'board-stage-issues'));
     stages.append(item);
@@ -124,13 +184,15 @@ export function renderBoard(root, project, options, actions) {
   for (const e of board.edges) if ([e.from, e.to].includes(options.selected)) { related.add(e.from); related.add(e.to); }
   function card(id, graph) {
     const task = board.byId.get(id), review = board.reviews.get(id);
-    const item = el('article', undefined, 'board-task' + (id === options.selected ? ' is-selected' : '') + (!matching.has(id) ? ' is-filtered' : '') + (options.selected && related.has(id) ? ' is-related' : ''));
+    const current = board.workByTask.get(id), status = taskStatus(task, current);
+    const item = el('article', undefined, 'board-task ' + statusTone(current?.phase || status.key) + (current?.claimed ? ' is-working' : '') + (id === options.selected ? ' is-selected' : '') + (!matching.has(id) ? ' is-filtered' : '') + (options.selected && related.has(id) ? ' is-related' : ''));
     item.dataset.taskId = id;
     const heading = button(undefined, () => actions.select(id), 'board-task-heading');
     heading.append(el('small', id), el('strong', task.title)); heading.title = `${id} · ${task.title}`;
     heading.setAttribute('aria-label', `查看任务 ${id}：${task.title}`); item.append(heading);
-    const badges = el('div', undefined, 'board-task-badges'); badges.append(pill(taskState(task), ['blocked','uncertain'].includes(task.state) ? 'danger' : terminal(task) ? 'passed' : ''), pill(review.text, 'brain ' + review.key)); item.append(badges);
-    item.append(el('small', `${task.stageId || '未登记阶段'} · 执行员 ${task.currentWorkerId || 'default'}`, 'board-task-meta'));
+    const badges = el('div', undefined, 'board-task-badges'); badges.append(pill(status.text, statusTone(status.key)), reviewPill(review)); item.append(badges);
+    const meta = current ? `${current.label} · ${endpointName(current.connection)}` : `${task.stageId || '未登记阶段'} · 执行员 ${task.currentWorkerId || 'default'}`;
+    const owner = el('small', meta, 'board-task-meta' + (current ? ' work-owner' : '')); owner.title = meta; item.append(owner);
     if (graph) { const deps = el('small', '前置：' + ((task.dependsOn || []).join('、') || '无'), 'board-task-meta'); deps.title = deps.textContent; item.append(deps); }
     if (!graph) {
       const deps = el('div', undefined, 'board-dependencies'); deps.append(el('span', '前置：'));

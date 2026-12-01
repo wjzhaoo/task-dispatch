@@ -8,7 +8,7 @@
 
 Web 默认“大脑＋初审端＋一名执行员”，创建表单将编号、能力与职责收进高级设置。创建目标后只保存，不提前授权；所有成员就绪后，用户在 Web 点击「开始」并确认，或由大脑按用户明确指令执行 `start-goal --goal <goalId> --confirmed`，才执行或入队。未就绪的开始请求会被拒绝，后续接入也不会补启动。新增目标复用项目及绑定，只邀请缺少成员，不改变当前目标的阶段、验收和团队。团队只能在没有活动目标时调整。
 
-领取 `kind: planning` 后按 goalId 与 brief 处理当前目标。plan/stage-register 自动关联当前目标，任务和阶段编号使用目标前缀以免重名；禁止跨目标混入审核。完成目标并通过完整阶段终审、任务和结算检查后，实际执行 `finish-goal --goal <goalId> --summary <验收摘要>`，再 `resume`。服务顺序执行下个已授权目标；空队列保留成员待命，不能自行 finish-project。阻塞时保留当前目标和队列，报告具体原因；未开始目标可在 Web 取消。服务重启保留开始授权、队列与规划，不重复创建目标或唤醒。
+领取 `kind: planning` 后按 goalId 与 brief 处理当前目标。plan/stage-register 自动关联当前目标，任务和阶段编号使用目标前缀以免重名；禁止跨目标混入审核。完成目标并通过完整阶段终审、任务和结算检查后，实际执行 `finish-goal --goal <goalId> --summary <验收摘要>`，按回执继续。服务顺序执行下个已授权目标；空队列保留成员待命，不能自行 finish-project。阻塞时保留当前目标和队列，报告具体原因；未开始目标可在 Web 取消。服务重启保留开始授权、队列与规划，不重复创建目标或唤醒。
 
 ## 非 Web 项目的人工启动
 
@@ -33,7 +33,7 @@ node "<client>" connect --provider "<当前真实平台>"
 ```
 
 <!-- [AI-added] 2026-09-17 11:46 -->
-命令默认使用 cwd、brain 和项目内 `.task-dispatch/runtime/<项目路径摘要>/` 独立服务目录；凭据也保存在该受保护且被忽略的运行目录。用户指定自定义服务目录时追加 `--data "<data>"`。每个角色 connect/rebind 复用用户已明确指定的平台或本端凭据记录的平台，不重复询问；仅缺少平台信息时才询问用户；不得根据模型、目录、环境变量或邀请来源猜测。`connect/rebind` 必须显式传 `--provider <真实平台>`，没有已确认平台可复用时，缺失和 `auto` 均会在任何服务或凭据副作用前被拒绝，并提示可选平台。brain/reviewer 支持 Codex、MiMo、Qoder、OpenCode、CodeArts、DSH 六种 wake 平台；只有 worker 可使用非 wake 的合法平台名。Codex 仅在显式 `--provider codex` 后读取 CODEX_THREAD_ID；MiMo、OpenCode、CodeArts、DSH 等 wake 平台必须由宿主提供真实 `--session-id`；Qoder 首次连接可传当前邀请的一次性 `--invitation-id`，由提示 Hook 与桥接共同核实真实 session 和 workspace。管理台生成的 `--managed-rebind --invitation-id` 对所有平台仅表示换绑授权，仍不能替代真实 session 身份。管理台改绑弹窗按平台分别给出提示词：MiMo、OpenCode、CodeArts、DSH 那份命令已带 `--session-id <当前真实会话 ID>` 占位，Codex 与 Qoder 那份不需要人工填会话 ID；接收端只复制与自己平台对应的那条，不要改用其他平台的命令或删改参数。改绑到 Qoder 时先把那条提示词原样发给目标 Qoder 会话（其中带 `[TASK-DISPATCH-INVITE:<uuid>]` 握手标识，Hook 据此记录会话身份），再执行提示词里的 `rebind` 命令；跳过粘贴会让握手文件缺失，改绑在任何服务副作用前被拒绝。其他 worker provider 直接进入 wait，不要求 session ID。OpenCode 使用真实 `ses_...` ID，安装与宿主条件见 [OpenCode 接入](opencode.md)。
+命令默认使用 cwd、brain 和项目内 `.task-dispatch/runtime/<项目路径摘要>/` 独立服务目录；凭据也保存在该受保护且被忽略的运行目录。用户指定自定义服务目录时追加 `--data "<data>"`。每个角色 connect/rebind 复用用户已明确指定的平台或本端凭据记录的平台，不重复询问；仅缺少平台信息时才询问用户；不得根据模型、目录、环境变量或邀请来源猜测。`connect/rebind` 必须显式传 `--provider <真实平台>`，没有已确认平台可复用时，缺失和 `auto` 均会在任何服务或凭据副作用前被拒绝，并提示可选平台。brain/reviewer 支持 Codex、MiMo、Qoder、OpenCode、CodeArts、Antigravity、DSH 七种 wake 平台；只有 worker 可使用非 wake 的合法平台名。Codex 仅在显式 `--provider codex` 后读取 CODEX_THREAD_ID；Antigravity 在显式选择后读取 ANTIGRAVITY_CONVERSATION_ID，并由 Sidecar 核验；MiMo、OpenCode、CodeArts、DSH 等 wake 平台必须由宿主提供真实 `--session-id`；Qoder 首次连接可传当前邀请的一次性 `--invitation-id`，由提示 Hook 与桥接共同核实真实 session 和 workspace。管理台生成的 `--managed-rebind --invitation-id` 对所有平台仅表示换绑授权，仍不能替代真实 session 身份。管理台改绑弹窗按平台分别给出提示词：MiMo、OpenCode、CodeArts、DSH 那份命令已带 `--session-id <当前真实会话 ID>` 占位，Antigravity、Codex 与 Qoder 那份不需要人工填会话 ID；接收端只复制与自己平台对应的那条，不要改用其他平台的命令或删改参数。改绑到 Qoder 时先把那条提示词原样发给目标 Qoder 会话（其中带 `[TASK-DISPATCH-INVITE:<uuid>]` 握手标识，Hook 据此记录会话身份），再执行提示词里的 `rebind` 命令；跳过粘贴会让握手文件缺失，改绑在任何服务副作用前被拒绝。其他 worker provider 直接进入 wait，不要求 session ID。OpenCode 使用真实 `ses_...` ID，安装与宿主条件见 [OpenCode 接入](opencode.md)。
 
 用户明确要求手动接入时，不自动派生任何会话：大脑只接入并生成邀请，等用户确认各端就绪且明确发令后才 plan。brain connect 在 reviewer 或计划内 worker 尚未连接时返回 `nextAction=setup-peers`：必须向用户展示 `reviewerInvite.text`；若 `workerInviteStatus=pending-staffing`，先执行 staff，再逐条展示回执中的 `workerInvites[].text`。即使回执同时包含 `parked:true`，也不能把角色配置误报为已完成或只回复等待。用户要求测试唤醒即由 connect/resume 核实适配器并配置，不能仅因 connect 返回 wakeEnabled:false 就默认 wait。先核对宿主真实会话目录与服务 workspace 一致，不能仅切换终端目录。status.connections 返回各绑定的会话 ID、wakeEnabled、provider、armed；armed 只证明曾 park，不保证通知已被处理。
 
@@ -89,7 +89,7 @@ node "<client>" status --credential "<credential>" --data "<data>"
 
 ## 自动待命与调度告警
 
-非 Web 目标项目由用户在大脑会话说一次“开始”；大脑据此执行 `start-work --confirmed`，其他角色接入后自动待命，无需再次确认开始。connect 成功配置唤醒后会实际 park，返回 `parked:true` 即可结束回合；若返回 job，立即处理，不丢弃。wait 平台按 nextInstruction 实际 resume，attention 必须报告具体缺项。大脑同样配置唤醒和待命，派单后实际 resume，不能只口头说等待。Codex 自动从精确匹配的本会话日志读取真实 turnId；无法核实才要求显式提供。
+非 Web 目标项目由用户在大脑会话说一次“开始”；大脑据此执行 `start-work --confirmed`，其他角色接入后自动待命，无需再次确认开始。connect 成功配置唤醒后会实际 park，返回 `parked:true` 即可结束回合；若返回 job，立即处理，不丢弃。wait 平台按 nextInstruction 实际 resume，attention 必须报告具体缺项。大脑同样配置唤醒和待命，登记阶段后按回执继续，返回 parked:true 即已待命。Codex 自动从精确匹配的本会话日志读取真实 turnId；无法核实才要求显式提供。
 
 `plan` 成功只表示入队，不能宣称对方已收到。核对 `dispatch.blocked/reason`、任务 attempt、wakeNotice 和 claim；存储阻塞必须向用户报告，管理台顶部和异常列表同时显示。清理缓存可双击仓库根目录 `清理缓存.bat`，自定义服务目录追加 `--data "服务目录"`，只预览追加 `--preview`。只删除当前保留策略允许清理的服务缓存；不会删除源工程、连接或任务。若剩余数据仍超限，明确报告仍阻塞。
 
