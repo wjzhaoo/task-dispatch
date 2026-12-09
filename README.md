@@ -122,6 +122,17 @@ node runtime/web-console.cjs
 
 当前目标由大脑明确完成验收后，服务继续下一个已授权目标；队列为空时保留成员待命。需要处理阻塞、换绑会话或恢复服务时，参阅[统一 Web 控制台](docs/admin-console.md)与[服务发现与接入](skills/task-dispatch/references/connection.md)。
 
+### 从 Codex Plan 发起分派
+
+两种入口都在业务项目的同一聊天中使用：
+
+| 何时决定分派 | 最短操作 |
+| --- | --- |
+| 开 Plan 时 | 打开 Plan，输入「`$task-dispatch` 为存档功能制定计划」。定稿后点击「执行计划」。 |
+| 计划定稿后 | 照常用 Plan 定稿，退出 Plan 模式，发送「分派任务」。 |
+
+大脑按最终版计划登记任务并提交阶段。首次使用需[接入大脑、初审端和执行员](skills/task-dispatch/references/connection.md)。非 Web 项目成员就绪后，可用上述确认直接开始。Web 管理的目标从控制台点击「开始」。重复提交同一计划时，查看已有阶段和进度。
+
 ### 只想先体验规划？
 
 安装后新建对话，输入：
