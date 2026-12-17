@@ -25,7 +25,7 @@ async function serve(root, { wakeAdapter, port = 0, logger = () => {} } = {}) {
   };
   const desktop = new Desktop(dispatcher);
   // [AI-added] 2026-09-15 18:56
-const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (require('./adapters/mimo-wake.cjs').WakeProviders)({qoder:{dataRoot:root}}));
+const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (require('../packages/session-wake').WakeProviders)({qoder:{dataRoot:root}}));
   let stopping = false, timer, usageCollection = null, nextUsageCollection = 0;
   // [AI-added] 2026-09-16: Browser monitoring shares the existing service and business guards.
   const monitor = new (require('./core/monitor.cjs').Monitor)(store, dispatcher, wake);

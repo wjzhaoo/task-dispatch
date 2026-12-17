@@ -1,0 +1,8 @@
+{
+  "name": "session-wake",
+  "version": "1.0.0",
+  "description": "Bind verified local AI sessions and deliver deduplicated notifications",
+  "type": "commonjs",
+  "main": "index.cjs",
+  "engines": { "node": ">=22" }
+}

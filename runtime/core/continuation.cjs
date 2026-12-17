@@ -1,11 +1,8 @@
 'use strict';
 const { bindingKey } = require('./bindings.cjs');
 const { assertRoleProvider, continuationMode } = require('./platforms.cjs');
-const hostCall = require('./host-call.cjs');
-
-function detail(error) {
-  return [...new Set([error.message, error.cause?.message, error.code || error.cause?.code].filter(Boolean))].join('; ');
-}
+const {prepareBinding} = require('../../packages/session-wake/core/binding.cjs');
+const {detail} = require('./host-call.cjs');
 
 // Resolve only the explicitly selected host. Verification never mutates bindings.
 async function prepare(wake, { role, workspace, sessionId }, input, binding = {}) {
@@ -20,16 +17,10 @@ async function prepare(wake, { role, workspace, sessionId }, input, binding = {}
   }
   if (continuationMode(provider) === 'wait') return { mode:'wait', provider };
   if (!sessionId) throw Error('缺少当前真实会话 ID；请用 connect --session-id 接入，不按目录猜测会话。');
-  const adapter = wake.forProvider(provider);
-  let turnId = input.turnId;
-  if (provider === 'codex' && !turnId) turnId = await hostCall.bounded('Resolve Codex turn', () => adapter.resolveTurn?.(sessionId, workspace), wake.readTimeoutMs);
-  if (provider === 'codex' && !turnId) throw Error('Codex 缺少真实 turnId；请执行 connect 或 resume --turn-id <真实当前回合 ID>。');
-  const candidate = { provider, threadId:sessionId,...(provider==='qoder'&&input.qoderDescriptorPath?{descriptorPath:input.qoderDescriptorPath}:{}), ...(turnId ? {turnId} : {}), ...(['qoder','opencode','codearts','antigravity','dsh'].includes(provider) ? {workspace} : {}) };
-  const info = await wake.verify(candidate, workspace);
-  const model = input.model || (provider === 'mimo' ? info.model : undefined);
-  if (provider === 'mimo' && !model) throw Error('MiMo 会话缺少模型信息；请补充 --model <已确认 provider/model>。');
-  if (model) candidate.model = model;
-  return { mode:'wake', provider, candidate:wake.configuration({role,workspace,sessionId}, candidate) };
+  const candidate = await prepareBinding(wake.forProvider(provider), {
+    provider, workspace, sessionId, turnId:input.turnId, model:input.model, descriptorPath:input.qoderDescriptorPath
+  }, wake.readTimeoutMs);
+  return {mode:'wake', provider, candidate};
 }
 
 function apply(wake, identity, plan) {

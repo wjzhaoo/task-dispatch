@@ -193,6 +193,7 @@ Qoder/QoderCN 的桥接分别位于 `.qoder/app/dev-extensions/task-dispatch-bri
 
 | 你想做什么 | 阅读 |
 | --- | --- |
+| 在其他 Node.js 项目复用会话绑定、恢复与可靠唤醒 | [独立包接入指南](packages/session-wake/README.md) · [离线示例](packages/session-wake/example.cjs) |
 | 查看控制台全部操作、目标队列与排障 | [统一 Web 控制台](docs/admin-console.md) |
 | 接入会话、理解首次连接与续接 | [服务发现与接入](skills/task-dispatch/references/connection.md) · [桌面客户端](skills/task-dispatch/references/desktop.md) |
 | 配置多个执行员、定向派单与交接 | [多执行员接入](skills/task-dispatch/references/workers.md) |

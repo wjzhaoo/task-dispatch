@@ -18,30 +18,7 @@ function workspaceKey(workspace) {
   return `${readableName(dir)}-${sha(dir.toLowerCase()).slice(0, 8)}`;
 }
 function desktopProjectId(workspace) { return `desktop-${workspaceKey(workspace)}`; }
-// [AI-added] 2026-09-22 09:20: Only rename contention is automatically retryable.
-class StorageWriteError extends Error {
-  constructor(cause,file,tmp,retryable){super(cause.message,{cause});this.name='StorageWriteError';this.code=cause.code;this.file=file;this.temporaryFile=tmp;this.retryable=retryable;}
-}
-function atomic(file, value, options = {}) {
-  const io=options.io||fs,wait=options.wait||(ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms));
-  const tmp = `${file}.${id()}.tmp`;let phase='write',complete=false;
-  try {
-    io.mkdirSync(path.dirname(file), { recursive: true });
-    const fd = io.openSync(tmp, 'wx', 0o600);
-    try { io.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); io.fsyncSync(fd); }
-    finally { io.closeSync(fd); }
-    complete=true;phase='rename';
-    const delays=[20,60,120];
-    for(let n=0;;n++){
-      try{io.renameSync(tmp,file);return;}
-      catch(e){if(!['EPERM','EBUSY'].includes(e.code)||n===delays.length)throw e;wait(delays[n]);}
-    }
-  }catch(e){
-    // A complete failed replacement is retained for diagnosis; never remove the target.
-    if(!complete){try{io.unlinkSync(tmp);}catch{}}
-    throw new StorageWriteError(e,file,tmp,phase==='rename'&&['EPERM','EBUSY'].includes(e.code));
-  }
-}
+const {atomic, StorageWriteError} = require('../../packages/session-wake/core/atomic.cjs');
 function atomicChanged(file,value) {
   if(fs.existsSync(file)&&JSON.stringify(read(file))===JSON.stringify(value))return false;
   atomic(file,value);return true;

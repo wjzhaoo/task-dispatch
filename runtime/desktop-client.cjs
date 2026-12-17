@@ -90,14 +90,14 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   // [AI-added] 2026-09-17 11:46
   if(command==='discover-session'){
     const provider=option('--provider');if(!provider||provider==='auto')throw Error('discover-session requires an explicit --provider');
-    const {WakeProviders}=require('./adapters/mimo-wake.cjs');
+    const {WakeProviders}=require('../packages/session-wake');
     const discovered=await require('./core/session-discovery.cjs').discover({workspace:require('./core/storage.cjs').plainDirectory(option('--workspace',process.cwd())),invitationId:option('--invitation-id'),provider},new WakeProviders({qoder:{dataRoot:root}}));
     console.log(JSON.stringify(discovered));if(!discovered.identified)process.exitCode=1;return;
   }
   const workspace=connecting?require('./core/storage.cjs').plainDirectory(workspaceForData):undefined;
   if (connecting) {
     if (!sessionId && requestedConnectProvider === 'qoder' && connectInvitationId) {
-      const {WakeProviders}=require('./adapters/mimo-wake.cjs');
+      const {WakeProviders}=require('../packages/session-wake');
       const records=new WakeProviders({qoder:{dataRoot:root}}).forProvider('qoder').resolveInvitation({workspace,invitationId:connectInvitationId});
       if(records.length!==1)throw Error(records.length ? 'Qoder invitation matches multiple hosts; generate a new invitation' : 'Qoder invitation handshake missing or expired; submit a fresh invitation in the target session or provide its real --session-id');
       sessionId=records[0].id;qoderDescriptorPath=records[0].descriptorPath;
