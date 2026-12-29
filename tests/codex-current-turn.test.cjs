@@ -70,4 +70,9 @@ test('Codex turn resolution chooses the current suffixed rollout over an older e
   assert.equal(usage.discoverCurrent(sessions, id), current);
   assert.equal(await new CodexWake().resolveTurn(id, workspace, sessions), 'current-turn');
   assert.equal(await new CodexWake().resolveTurn(id, path.join(root, 'other'), sessions), undefined);
+  fs.appendFileSync(current,'\n{broken\n'+JSON.stringify({type:'event_msg',text:'x'.repeat(1024*1024)})+'\n'+
+    '{"type":"turn_\\u0063ontext","payload":{"turn_id":"escaped"}}\n');
+  assert.equal(await new CodexWake().resolveTurn(id, workspace, sessions), 'escaped');
+  fs.appendFileSync(current,JSON.stringify({type:'session_meta',payload:{id:crypto.randomUUID(),cwd:workspace}}));
+  assert.equal(await new CodexWake().resolveTurn(id, workspace, sessions), undefined);
 });

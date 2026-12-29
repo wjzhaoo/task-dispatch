@@ -45,7 +45,7 @@ function pendingNotice(p, marker, taskId) {
     const job = require('./brain-attention.cjs').job(p);
     if (job && marker === 'TASK-DISPATCH-ATTENTION:' + job.alertId) record = p.tasks[job.taskId].attention;
   }
-  if (record) return {key:'brain', record};
+  if (record && !require('./work-gate.cjs').taskExecuting(p)) return {key:'brain', record};
 }
 
 function readNotice(target, marker) {
@@ -78,8 +78,39 @@ function writeNotice(target, marker, change) {
   record.wakeNotice[field] = value;
   return true;
 }
+// A fingerprint only includes work that just became deliverable. Delivery
+// bookkeeping, history polling and progress updates must not wake the scanner.
+function readyTargets(p) {
+  if(!p || p.paused || p.completedAt || p.archivedAt || require('./startup.cjs').waiting(p))return '';
+  const targets=[];
+  function add(key,record,marker) {
+    const b=p.bindings?.[key];
+    if (!b?.wake || !b.armed || b.continuationError || !record || !marker) return;
+    const notice=record.wakeNotice;
+    if(notice?.marker===marker && ['sending','sent','uncertain'].includes(notice.status))return;
+    targets.push([marker,b.clientId,b.wake.threadId]);
+  }
+  for(const task of Object.values(p.tasks)){
+    const run=task.attempts.at(-1);
+    if (run?.delivery && !run.settled && !run.claimedBy)
+      add(bindingKey(run),run,'TASK-DISPATCH-WAKE:'+run.id);
+  }
+  if(p.bindings?.brain?.armed && !require('./work-gate.cjs').taskExecuting(p)) {
+    const stage=require('./stage-review.cjs').job(p);
+    if(stage && (stage.kind!=='stage_review'||!p.reviewStages[stage.roundId].attempt.claimedBy))
+      add('brain',p.reviewStages[stage.roundId],'TASK-DISPATCH-BATCH:'+(stage.attemptId||stage.alertId));
+    const scope=require('./scope-recovery.cjs').job(p), attention=require('./brain-attention.cjs').job(p);
+    if(scope)add('brain',p.tasks[scope.taskId].scopeAlert,'TASK-DISPATCH-SCOPE:'+scope.alertId);
+    if(attention)add('brain',p.tasks[attention.taskId].attention,'TASK-DISPATCH-ATTENTION:'+attention.alertId);
+    if(p.planning?.state==='pending' && !p.planning.needsAttention)add('brain',p.planning,'TASK-DISPATCH-PLANNING:'+p.planning.id);
+  }
+  return targets.length ? JSON.stringify(targets) : '';
+}
+
 class Wake {
   constructor(desktop,adapter) { this.desktop=desktop;this.store=desktop.store;this.adapter=adapter;this.busy=null;this.stopped=false;this.next=0;this.readTimeoutMs=15000;this.sendTimeoutMs=30000;
+    this.pending=new Set();
+    if (desktop.d?.work) this.hostGate = new (require('./host-gate.cjs').HostGate)(this, desktop.d.work);
     // Persisted wake bindings are unverified until the first bounded host read after restart.
     // Waiting for that read must not turn a healthy collecting stage into a permanent block.
     if(desktop.d&&this.store.state?.projects)desktop.d.reviewerChecks = new Map(Object.values(this.store.state.projects)
@@ -88,13 +119,13 @@ class Wake {
   }
   forProvider(provider) {
     if (!provider) throw Error('Wake provider is required');
-    if (this.adapter.forProvider) return this.adapter.forProvider(provider);
-    if (provider !== 'codex') throw Error('Wake provider not connected: '+provider);
-    return this.adapter;
+    if (!this.adapter.forProvider && provider !== 'codex') throw Error('Wake provider not connected: '+provider);
+    const adapter = this.adapter.forProvider ? this.adapter.forProvider(provider) : this.adapter;
+    return this.hostGate ? this.hostGate.wrap(adapter) : adapter;
   }
   canNotify(p, marker, expected, taskId) {
     if (this.stopped || !p || p.paused || p.archivedAt || p.completedAt) return false;
-    if (marker?.startsWith('TASK-DISPATCH-BATCH:') && this.desktop.d?.pendingSettlements?.size) return false;
+    if (this.desktop.d?.pendingSettlements?.size || this.desktop.d?.stopping) return false;
     const target = pendingNotice(p, marker, taskId);
     const b = target && p.bindings?.[target.key];
     return !!b?.armed && !b.continuationError && b.clientId === expected.clientId &&
@@ -109,6 +140,12 @@ class Wake {
     return hostCall.send(adapter, binding, message, timeoutMs, () => this.canNotify(project(), marker, expected));
   }
   async notify(p, b, marker, message, uncertainMessage, taskId) {
+    if(!this.canNotify(this.store.state.projects[p.id],marker,b,taskId))return;
+    const invoke=()=>this.deliverNotice(p,b,marker,message,uncertainMessage,taskId);
+    const gate=this.desktop.d?.work;
+    return gate ? gate.notify(p.id,invoke) : invoke();
+  }
+  async deliverNotice(p, b, marker, message, uncertainMessage, taskId) {
     const project = () => this.store.state.projects[p.id];
     const current = () => this.canNotify(project(), marker, b, taskId);
     if (!current()) return;
@@ -158,6 +195,7 @@ class Wake {
     this.desktop.assertBinding(identity);
     const candidate = this.candidate(identity, input), p = this.store.state.projects[identity.projectId];
     await this.verify(candidate, p.workspace);
+    if (this.stopped || this.desktop.d?.stopping) throw Error('Service stopping');
     this.apply(identity, candidate);
     return {ok:true};
   }
@@ -180,9 +218,33 @@ class Wake {
     if (!parked) return {parked:false,nextAction:'attention',nextInstruction:'当前会话尚未就绪。核对原任务的领取状态、项目暂停状态和续接配置。'};
     return {parked:true,planningBlock:this.store.state.projects[identity.projectId].planning?.resolution||null,message:'End this model turn. The service will notify this thread when work arrives. Do not poll or call wait.'};
   }
+  committed(state,previous) {
+    if(this.stopped)return;
+    for(const p of Object.values(state.projects)) {
+      const ready=readyTargets(p);
+      if(ready && ready!==readyTargets(previous?.projects[p.id]))this.pending.add(p.id);
+    }
+    this.schedule();
+  }
+  schedule() {
+    if(this.stopped || this.busy || this.scheduled || !this.pending.size || this.desktop.d.pendingSettlements.size)return;
+    this.scheduled=setImmediate(()=>{
+      this.scheduled=null;
+      if(this.stopped || this.busy || this.desktop.d.pendingSettlements.size)return;
+      const targets=this.pending;this.pending=new Set();
+      this.run(targets).catch(e=>{this.error=e.message;});
+    });
+  }
   tick() {
-    if(this.stopped||this.busy||Date.now()<this.next)return;
-    this.busy=this.run().catch(e=>{this.error=e.message;}).finally(()=>{this.next=Date.now()+3000;this.busy=null;});
+    if(this.stopped || this.busy || this.desktop.d.pendingSettlements.size)return;
+    if(this.pending.size)this.schedule();
+    if(Date.now()<this.next || this.scheduled)return;
+    this.run().catch(e=>{this.error=e.message;}).finally(()=>{this.next=Date.now()+3000;});
+  }
+  run(targets) {
+    if(this.stopped)return Promise.resolve();
+    if(!this.busy) this.busy=this.scan(targets).finally(()=>{this.busy=null;this.schedule();});
+    return this.busy;
   }
   // [AI-added] 2026-09-20: A restartable host failure (Qoder bridge not loaded, MiMo Desktop
   // closed) triggers the adapter's own rate-limited repair, which starts/restarts the app so the
@@ -192,7 +254,7 @@ class Wake {
   async repair(adapter, error, context) {
     let result;
     try { result = await repairHost(adapter, error, this.sendTimeoutMs); } catch { return {attempted:false,note:'宿主应用自动修复失败，请手动重启宿主应用'}; }
-    if (!result) return null;
+    if (!result || this.stopped) return null;
     this.store.change(s => this.store.event(s, 'wake_repair', { ...context, action: error.repairAction || (result.action === 'restart' ? 'restart' : 'launch'), attempted: !!result.attempted, outcome: result.action || result.reason, exe: result.exe || null, killed: result.killed ?? null }));
     if (result.attempted) return {attempted:true,note:`服务已自动${result.action === 'restart' ? '重启' : '启动'}宿主应用（${result.exe}），等待唤醒自动重试`};
     if (result.reason === 'rate-limited') return null;
@@ -200,12 +262,17 @@ class Wake {
     if (result.reason === 'status-unknown') return {attempted:false,note:'宿主应用无响应且状态未知，服务不会强杀；请手动重启宿主应用'};
     return {attempted:false,note:`宿主应用自动修复未执行（${result.reason}${result.error ? '：' + result.error : ''}），需人工处理`};
   }
-  async run() {
+  async scan(targets) {
     for(const p of Object.values(this.store.state.projects)) {
+      if(this.stopped || this.desktop.d.pendingSettlements.size)return;
+      if(targets && !targets.has(p.id))continue;
       if(p.paused||p.completedAt||p.mode!=='desktop')continue;
       require('./brain-attention.cjs').reconcile(this.desktop.d,p.id);
       const reviewer=p.bindings?.reviewer;
-      if(reviewer?.wake) {
+      // A verified member waiting for user authorization does not need a
+      // second host read. A restart still requires the first presence check.
+      const waiting=require('./startup.cjs').waiting(p);
+      if(reviewer?.wake && ((!targets && !waiting) || !require('./pre-review.cjs').online(this.desktop.d,p))) {
         try {
           const info=await hostCall.read(this.forProvider(reviewer.wake.provider),reviewer.wake,this.readTimeoutMs);
           if(info.thread?.id===reviewer.wake.threadId && sessionBinding.sameWorkspace(p.workspace, info.thread.cwd) &&
@@ -216,8 +283,12 @@ class Wake {
         } catch { /* A stale wake binding is not proof of presence. */ }
         finally { if(this.desktop.d.reviewerChecks?.get(p.id)===reviewer.clientId)this.desktop.d.reviewerChecks.delete(p.id); }
       }
-      if(require('./startup.cjs').waiting(p))continue;
-      if(p.resumeWake) await require('./resume-wake.cjs').deliver(this,p.id);
+      if(this.stopped || this.desktop.d.pendingSettlements.size)return;
+      if(waiting)continue;
+      if (p.resumeWake) {
+        const resume = () => require('./resume-wake.cjs').deliver(this,p.id);
+        await (this.desktop.d.work ? this.desktop.d.work.notify(p.id,resume) : resume());
+      }
       require('./planning.cjs').reconcile(this.store,p.id);
       if(require('./stage-review.cjs').job(this.store.state.projects[p.id]))await this.batchNotice(p.id);
       else if(require('./scope-recovery.cjs').job(this.store.state.projects[p.id]))await this.scopeNotice(p.id);
@@ -331,6 +402,6 @@ class Wake {
     await this.notify(p, binding, marker, `项目 ${projectId} 有 ${job.kind} 待办。立即调用终端工具，复用已有客户端、credential 和 data 路径实际执行 claim，并完成批次逐项审核或阻塞处置。不要仅展示命令；领取后按返回指令提交并 park。`,
       '批次通知送达不确定，请核对目标会话；不自动重发。');
   }
-  async close(){this.stopped=true;await this.busy;}
+  async close(){this.stopped=true;clearImmediate(this.scheduled);this.pending.clear();await this.busy;}
 }
 module.exports={Wake};

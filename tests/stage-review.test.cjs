@@ -119,3 +119,54 @@ test('cascade reset expands downstream stage peers until the dependency graph is
  const p={tasks:{A:{id:'A'},B:{id:'B',dependsOn:['A']},C:{id:'C'},D:{id:'D',dependsOn:['C']},E:{id:'E'}},reviewStages:{later:{reviewTaskIds:['D','E']},earlier:{reviewTaskIds:['B','C']}}};
  assert.deepEqual(new Set(lifecycle.descendants(p,'A')),new Set(['A','B','C','D','E']));
 });
+
+test('plan-many commits five ordered drafts once and keeps stage confirmation separate', async t=>{
+  const x=await require('./stage-fixture.cjs').setup(t);
+  const drafts=Array.from('ABCDE',(id,i)=>({id,title:id,instructions:'实现',acceptance:'通过',
+    allowedPaths:[id+'.txt'],maxAttempts:7,dependsOn:i?['ABCDE'[i-1]]:[]}));
+  const plan=tasks=>x.desktop.planMany(x.identities.brain,tasks);
+  const tick=t.mock.method(x.d,'tick');
+  const before=x.store.state.revision;
+  assert.throws(()=>x.desktop.planMany(x.identities.worker,drafts),/Only brain/);
+  assert.throws(()=>plan([]),/non-empty/);
+  assert.throws(()=>plan([drafts[0],drafts[0]]),/Duplicate/);
+  assert.throws(()=>plan([drafts[1],drafts[0]]),/missing dependency/);
+  assert.throws(()=>plan([...drafts.slice(0,-1),{...drafts.at(-1),dependsOn:['toString']}]),/missing dependency/);
+  assert.throws(()=>plan([...drafts.slice(0,-1),{...drafts.at(-1),validationProfile:'unapproved'}]),/Unknown approved/);
+  assert.equal(x.store.state.revision,before);
+  assert.equal(tick.mock.callCount(),0);
+  const batch=plan(drafts);
+  assert.equal(batch.created,5);
+  assert.deepEqual(batch.items,drafts.map(({id})=>({id,duplicate:false})));
+  assert.equal(x.store.state.revision,before+1);
+  assert.equal(tick.mock.callCount(),1);
+  assert.equal(x.store.state.events.filter(e=>e.type==='task_created').length,5);
+  assert.equal(x.d.active.size,0);
+  assert.ok(Object.values(x.p().tasks).every(item=>!item.attempts.length&&!item.stageId));
+  assert.equal(plan(drafts.map(d=>({...d,maxAttempts:80}))).duplicate,true);
+  assert.equal(x.store.state.revision,before+1);
+  assert.equal(x.p().tasks.A.maxAttempts,7);
+  assert.equal(tick.mock.callCount(),1);
+  const extra={...drafts[0],id:'F'};
+  assert.throws(()=>plan([extra,{...drafts[2],title:'冲突'}]),/Conflicting/);
+  assert.equal(x.p().tasks.F,undefined);
+  assert.deepEqual(plan([drafts[0],extra]).items,[{id:'A',duplicate:true},{id:'F',duplicate:false}]);
+  x.register(x.definition(Object.keys(x.p().tasks)));
+  assert.throws(()=>plan([{...extra,id:'G'}]),/frozen/);
+  assert.equal((await x.claim('worker')).taskId,'A');
+});
+
+test('a failed batch state write restores all task and event state', async t=>{
+  const x=await require('./stage-fixture.cjs').setup(t);
+  const before=x.store.state, io=require('node:fs'), original=io.renameSync;
+  const failure=t.mock.method(io,'renameSync',function(src,dst) {
+    if(dst===x.store.file)throw Object.assign(Error('simulated disk full'),{code:'ENOSPC'});
+    return original(src,dst);
+  });
+  const tasks=['one','two'].map(id=>({id,title:id,instructions:id,acceptance:id,allowedPaths:[id]}));
+  try { assert.throws(()=>x.desktop.planMany(x.identities.brain,tasks),/disk full/); }
+  finally { failure.mock.restore(); }
+  assert.equal(x.store.state,before);
+  assert.deepEqual(JSON.parse(io.readFileSync(x.store.file)),JSON.parse(JSON.stringify(before)));
+  assert.equal(x.desktop.planMany(x.identities.brain,tasks).created,2);
+});

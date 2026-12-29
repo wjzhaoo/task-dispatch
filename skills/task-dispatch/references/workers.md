@@ -76,7 +76,7 @@ Web 目标项目直接复用页面已保存的团队：默认大脑、初审端�
 
 返回 workerInvites，逐条展示给用户。任务必须填写对应 workerId/requiredCapability。能力是用户核实的标签，不是自动模型检测；现有合适 worker 直接复用。若无需执行工作 workers 可为空。
 
-当前 executionMode=serial-shared-workspace：同项目仍串行。concurrencyRequested 记录评估意图，不启动并发。只有隔离工作区、候选合并和集成验收机制就绪后才能并发；共享文件、未冻结接口和依赖任务保持串行。跨独立项目沿用服务既有并发限制。
+当前采用 `executionMode=serial-shared-workspace`。`concurrencyRequested` 只记录意图。同一用户目录下参与协调的服务共用一个文件任务名额，跨项目也要排队。不能按文件名、工作区或模型名推断隔离。提交前停止自己启动的写入进程，确认没有待完成的写入。
 
 ## 任务改派
 

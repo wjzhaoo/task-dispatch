@@ -10,13 +10,18 @@ const wizard = require('./wizard.cjs');
 const { alive, atomic, read } = require('./core/storage.cjs');
 
 const json = (res, code, value, headers = {}) => { res.writeHead(code, { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store', ...headers }); res.end(JSON.stringify(value)); };
-async function body(req) { const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>32768)throw Error('请求超过 32 KiB');chunks.push(chunk);}return JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}'); }
+const { readJson } = require('./core/request.cjs');
+const body = req => readJson(req, 32768, '{}');
 function cookie(req) { return (req.headers.cookie||'').split(';').map(value=>value.trim()).find(value=>value.startsWith('td_catalog='))?.slice(11); }
 // [AI-added] 2026-09-21: Stopping a service affects every project sharing that data root, so the
 // home page guard reads the whole state file instead of the single card's workspace.
 function serviceFacts(dataRoot) {
   const facts = { inFlight: 0, unclaimed: 0 };
   let state; try { state = registry.stateAt(dataRoot); } catch { return facts; }
+  return stateFacts(state);
+}
+function stateFacts(state) {
+  const facts = { inFlight: 0, unclaimed: 0 };
   for (const project of Object.values(state?.projects || {})) for (const task of Object.values(project?.tasks || {})) {
     if (['running', 'reviewing'].includes(task.state)) facts.inFlight++;
     const attempt = task.attempts?.at(-1);
@@ -29,16 +34,26 @@ function serviceVersion(dataRoot) {
   try { return JSON.parse(fs.readFileSync(path.join(dataRoot, 'endpoint.json'), 'utf8')).version || null; } catch { return null; }
 }
 function projectView(options = {}) {
+  // Keep a single validated view per service for this response only.
+  const services = new Map();
   return registry.catalog(options).map(entry => {
-    let project, taskCount=0, activeTaskCount=0;
-    try {
-      const state=registry.stateAt(entry.dataRoot); project=Object.values(state?.projects||{}).find(item=>registry.pathKey(item.workspace)===registry.pathKey(entry.workspace));
-      const tasks=Object.values(project?.tasks||{}); taskCount=tasks.length; activeTaskCount=tasks.filter(task=>!require('./core/task-state.cjs').terminal(task)).length;
-    } catch { /* Catalog availability is reported without exposing service state. */ }
-    const online=registry.online(entry.dataRoot);
+    const key=registry.pathKey(entry.dataRoot), online=entry.online;
+    if (!services.has(key)) {
+      let state;
+      try { state=registry.stateAt(entry.dataRoot); }
+      catch { /* Report availability without exposing unreadable state. */ }
+      services.set(key,{
+        projects:new Map(Object.values(state?.projects||{}).filter(p=>typeof p?.workspace==='string').map(p=>[registry.pathKey(p.workspace),p])),
+        facts:stateFacts(state),
+        ...(online?{version:serviceVersion(entry.dataRoot)}:{})
+      });
+    }
+    const service=services.get(key),project=service.projects.get(registry.pathKey(entry.workspace));
+    const tasks=Object.values(project?.tasks||{}),taskCount=tasks.length;
+    const activeTaskCount=tasks.filter(task=>!require('./core/task-state.cjs').terminal(task)).length;
     return { key:entry.key, projectId:project?.id||entry.projectId, title:project?.title, workspace:entry.workspace, dataRoot:entry.dataRoot, workspaceExists:entry.workspaceExists,
       dataExists:entry.dataExists, online, taskCount, activeTaskCount, completed:!!project?.completedAt, paused:!!project?.paused,
-      ...(online ? { ...serviceFacts(entry.dataRoot), serviceVersion: serviceVersion(entry.dataRoot) } : serviceFacts(entry.dataRoot)) };
+      ...service.facts, ...(online ? {serviceVersion:service.version} : {}) };
   });
 }
 // [AI-added] 2026-09-19 00:35
@@ -53,12 +68,22 @@ function catalogEntry(key, options = {}) {
 // [AI-added] 2026-09-19 00:35
 // The gateway holds one server-side admin session per project service in memory.
 // The admin token never leaves this process; browsers only hold the catalog session.
-async function gatewayLogin(entry) {
-  if (!await wizard.online(entry.dataRoot)) await wizard.start(entry.dataRoot);
-  const endpoint = JSON.parse(fs.readFileSync(path.join(entry.dataRoot, 'endpoint.json'), 'utf8'));
+async function requestTicket(root) {
+  const endpoint = read(path.join(root,'endpoint.json'));
+  if (!Number.isInteger(endpoint.port) || endpoint.port<1 || endpoint.port>65535) throw Error('项目服务端口无效，请核实该服务');
   const base = `http://127.0.0.1:${endpoint.port}`;
-  const token = fs.readFileSync(path.join(entry.dataRoot, 'admin-token'), 'utf8').trim();
+  const token = fs.readFileSync(path.join(root,'admin-token'),'utf8').trim();
   const ticketResponse = await fetch(base + '/admin/ticket', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000) });
+  return {base,ticketResponse};
+}
+async function gatewayLogin(entry) {
+  // The authenticated ticket request is also the online check. A full
+  // /status includes every task, receipt summary and binding in the service.
+  const {base,ticketResponse}=await requestTicket(entry.dataRoot).catch(async error=>{
+    if(error.code!=='ENOENT' && error.cause?.code!=='ECONNREFUSED')throw error;
+    await wizard.start(entry.dataRoot);
+    return requestTicket(entry.dataRoot);
+  });
   let ticketResult; try { ticketResult = JSON.parse(await ticketResponse.text()); } catch { throw Error('目标项目服务尚未支持 Web 管理台，请在安全边界重启该项目服务'); }
   if (!ticketResponse.ok || typeof ticketResult.ticket !== 'string') throw Error(ticketResult.error || '目标项目服务尚未支持 Web 管理台，请在安全边界重启该项目服务');
   const ticket = ticketResult.ticket;
@@ -123,25 +148,49 @@ async function serve({port=0,registryOptions={},stateFile}={}) {
     return !await wizard.online(root);
   }
   async function forwardStream(req,res,key,session){
-    let upstream=null;
-    for(let attempt=0;attempt<2;attempt++){
-      const gateway=await gatewaySession(key,attempt>0);
-      try{upstream=await fetch(gateway.base+'/admin/api/stream'+new URL(req.url,'http://127.0.0.1').search,{headers:{Cookie:gateway.cookie}});}
-      catch{gatewaySessions.delete(key);upstream=null;continue;}
-      if(upstream.status===401&&attempt===0){gatewaySessions.delete(key);upstream=null;continue;}
-      break;
+    const controller=new AbortController();
+    const cancel=()=>controller.abort();
+    const cursor=req.headers['last-event-id'];
+    const validCursor=/^\d{1,16}$/.test(cursor) && Number.isSafeInteger(Number(cursor));
+    const search=new URL(req.url,'http://127.0.0.1').search;
+    const timer=setTimeout(cancel,Math.max(1000,session.expires-Date.now()));
+    timer.unref();
+    activeStreams.add(controller);
+    res.once('close',cancel);
+    try {
+      let upstream;
+      for(let attempt=0;attempt<2;attempt++){
+        const gateway=await gatewaySession(key,attempt>0);
+        if(controller.signal.aborted)return;
+        // Pass only the validated browser cursor and the gateway's own cookie.
+        const headers={Cookie:gateway.cookie,...(validCursor?{'Last-Event-ID':cursor}:{})};
+        try{upstream=await fetch(gateway.base+'/admin/api/stream'+search,{headers,signal:controller.signal});}
+        catch{if(controller.signal.aborted)return;gatewaySessions.delete(key);continue;}
+        if(upstream.status===401&&attempt===0){
+          await upstream.body?.cancel();gatewaySessions.delete(key);upstream=null;continue;
+        }
+        break;
+      }
+      if(!upstream)return json(res,502,{error:'无法连接项目服务事件流'});
+      if(!upstream.ok||!upstream.body){
+        const text=await upstream.text().catch(()=>'');
+        res.writeHead(upstream.status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
+        res.end(text);return;
+      }
+      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store',Connection:'keep-alive'});
+      for await(const chunk of upstream.body){
+        if(res.destroyed||res.writableEnded)break;
+        if(!res.write(chunk))await require('node:events').once(res,'drain',{signal:controller.signal});
+      }
+    } catch(error) {
+      if(!res.headersSent && !controller.signal.aborted)throw error;
+    } finally {
+      clearTimeout(timer);
+      activeStreams.delete(controller);
+      res.off('close',cancel);
+      if((res.headersSent || controller.signal.aborted) && !res.writableEnded && !res.destroyed)res.end();
+      controller.abort();
     }
-    if(!upstream)return json(res,502,{error:'无法连接项目服务事件流'});
-    if(!upstream.ok||!upstream.body){const text=await upstream.text().catch(()=>'');res.writeHead(upstream.status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(text);return;}
-    res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store',Connection:'keep-alive'});
-    // The forwarded stream ends with the catalog session or the client connection.
-    const timer=setTimeout(()=>{try{res.end();}catch{}upstream.body.cancel().catch(()=>{});},Math.max(1000,session.expires-Date.now()));
-    if(timer.unref)timer.unref();
-    const cancel=()=>{clearTimeout(timer);activeStreams.delete(upstream.body);upstream.body.cancel().catch(()=>{});};
-    activeStreams.add(upstream.body);res.once('close',cancel);
-    try{for await(const chunk of upstream.body){if(res.destroyed||res.writableEnded)break;if(!res.write(chunk))await new Promise(resolve=>res.once('drain',resolve));}}
-    catch{/* The upstream stream was aborted; the client close handler already ran. */}
-    clearTimeout(timer);activeStreams.delete(upstream.body);try{res.end();}catch{}
   }
   const tickets=new Map(),sessions=new Map(),assets={'/catalog/':'index.html','/catalog/app.js':'app.js','/catalog/style.css':'style.css','/catalog/task-board.mjs':'task-board.mjs','/catalog/project-setup.mjs':'project-setup.mjs','/catalog/command-policy.mjs':'command-policy.mjs'};
   const cleanup=setInterval(()=>{const now=Date.now();for(const[key,expires]of tickets)if(expires<now)tickets.delete(key);for(const[key,value]of sessions)if(value.expires<now)sessions.delete(key);},60000);cleanup.unref();
@@ -249,7 +298,7 @@ async function serve({port=0,registryOptions={},stateFile}={}) {
   if(record)atomic(record,{version:1,pid:process.pid,port:bound,token,startedAt:new Date().toISOString()});
   const createTicket=()=>{const ticket=crypto.randomBytes(32).toString('hex');tickets.set(ticket,Date.now()+60000);return `http://127.0.0.1:${server.address().port}/catalog/#ticket=${ticket}`;};
   // [AI-added] 2026-09-19 00:35: also drop forwarded project streams and gateway sessions on shutdown.
-  const close=()=>new Promise(resolve=>{clearInterval(cleanup);for(const body of activeStreams)body.cancel().catch(()=>{});activeStreams.clear();gatewaySessions.clear();server.close(resolve);server.closeAllConnections();
+  const close=()=>new Promise(resolve=>{clearInterval(cleanup);for(const controller of activeStreams)controller.abort();activeStreams.clear();gatewaySessions.clear();server.close(resolve);server.closeAllConnections();
     if(record)try{const current=read(record);if(current.pid===process.pid&&current.port===bound)fs.rmSync(record,{force:true});}catch{}});
   return {server,createTicket,close,port:bound,projectView:()=>projectView(registryOptions)};
 }

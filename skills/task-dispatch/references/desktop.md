@@ -18,7 +18,8 @@ Codex 仅在已明确选择 codex 后读取 CODEX_THREAD_ID；服务从该真实
 connect 自动完成真实会话核验、注册、续接配置和待命，返回最终结果；无需再手工配置唤醒或重复查询 status。服务已启动时，客户端只请求轻量 `/ready` 和一次 `connect`；绑定和待命在一个同步事务中提交。宿主核验在事务前执行，失败不会发布新绑定。相同有效绑定的重连复用核验结果和凭据，不重复写入状态、凭据和连接描述。
 
 - `job` / `nextAction:work`：处理正式任务并提交。回执返回 `parked:true` 时已登记待命，返回 `nextAction:claim` 时继续领取。旧版回执要求 `park` 或 `resume` 时执行对应命令。
-- `parked:true`：已待命，结束当前回合，等待服务唤醒。
+- 以最外层 `nextAction` 为准。若为 `setup-peers`，按回执补齐缺少的团队配置或成员邀请。不能因内层 `standby` 或 `parked:true` 跳过此步。
+- `nextAction:standby` 且 `parked:true` 表示已待命，结束本回合，无需额外 status、park 或 resume。
 - `nextAction:wait`：实际执行 `resume --seconds 60`，由本地进程阻塞等待；宿主工具超时至少 90 秒。有进程会话 ID 就续等原进程，不重复启动等待。
 - `nextAction:attention`：展示具体错误，只补缺项，不循环重试。
 - `completed:true`：项目已结束，停止协作。用户明确继续原项目时，由大脑 `connect --continue` 重新打开。

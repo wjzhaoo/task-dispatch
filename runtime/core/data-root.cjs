@@ -45,14 +45,26 @@ function ensureProjectLayout(workspace, root = projectDataRoot(workspace)) {
   const expected = projectDataRoot(resolvedWorkspace), target = path.resolve(root);
   if (target !== expected) return target;
   const control = projectControlRoot(resolvedWorkspace), ignore = path.join(control, '.gitignore');
-  if (fs.existsSync(control) && fs.lstatSync(control).isSymbolicLink()) throw Error('Project dispatch directory cannot be a symlink/junction');
-  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  let text = fs.existsSync(ignore) ? fs.readFileSync(ignore, 'utf8') : '';
-  const lines = text.split(/\r?\n/).map(value => value.trim());
-  if (!lines.includes('runtime/')) {
-    text = text.replace(/\s*$/, '') + (text.trim() ? '\n' : '') + '# [AI-added] task-dispatch private runtime\nruntime/\n';
-    fs.writeFileSync(ignore, text, { encoding: 'utf8', mode: 0o600 });
+  for (const dir of [control, path.dirname(target), target]) {
+    if (fs.lstatSync(dir,{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Project dispatch directory cannot be a symlink/junction');
   }
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  function current() {
+    const stat=fs.lstatSync(ignore,{throwIfNoEntry:false});
+    if (!stat) return '';
+    if (!stat.isFile() || stat.nlink!==1) throw Error('Project dispatch .gitignore must be a regular, unshared file');
+    return new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(ignore));
+  }
+  const configured=text=>text.split(/\r?\n/).some(line=>line.trim()==='runtime/');
+  // Catalog setup and a connection can race even in different processes.
+  // Keep the common read-only path free of writes, then recheck under lock.
+  if (!configured(current())) require('./exclusive-record.cjs').withExclusiveUpdate(path.join(target,'layout'),()=>{
+    const text=current();
+    if (configured(text)) return;
+    const eol=text.includes('\r\n')?'\r\n':'\n';
+    const prefix=text && !text.endsWith('\n')?eol:'';
+    fs.appendFileSync(ignore,prefix+'# [AI-added] task-dispatch private runtime'+eol+'runtime/'+eol,{encoding:'utf8',mode:0o600});
+  });
   return target;
 }
 

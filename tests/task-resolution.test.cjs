@@ -68,7 +68,10 @@ test('replacement relationships reject unsafe or ambiguous resolution',t=>{
  blocked(x.d,'UNCERTAIN');
  x.store.change(s=>{s.projects.p.tasks.UNCERTAIN.state='uncertain';});
  assert.throws(()=>x.d.resolveTask('p','UNCERTAIN','FIX','unsafe'),/Only a blocked task/);
- x.d.addTask('p',{id:'FUTURE',title:'future',instructions:'future',acceptance:'future',allowedPaths:['README.md']});
+ const future={id:'FUTURE',title:'future',instructions:'future',acceptance:'future',allowedPaths:['README.md']};
+ assert.throws(()=>x.d.addTask('p',future),/still running|settlement/);
+ x.d.retry('p','UNCERTAIN',true);
+ x.d.addTask('p',future);
  blocked(x.d,'CYCLE');x.store.change(s=>{s.projects.p.tasks.CYCLE.supersedes=['FUTURE'];});
  assert.throws(()=>x.d.reviseTask('p','FUTURE',{id:'FUTURE',title:'future',instructions:'future',acceptance:'future',allowedPaths:['README.md'],supersedes:['CYCLE'],supersedeReason:'invalid cycle'},'invalid cycle'),/would create a cycle/);
 });

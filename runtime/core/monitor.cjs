@@ -146,12 +146,13 @@ class Monitor extends EventEmitter {
     if (this.closed || this.listenerCount('change') + this.listenerCount('event') < 1) return;
     // Limit probes across all projects. Host adapters own request timeouts.
     for (const p of Object.values(this.store.state.projects)) for (const [key, b] of Object.entries(p.bindings || {})) {
-      if (this.inFlight.size >= 4) return;
+      if (this.inFlight.size || this.wake.busy || this.wake.scheduled || this.wake.hostGate?.timedOut) return;
       void this.probe(p, key, b);
     }
   }
-  snapshot() {
-    const projects = Object.values(this.store.state.projects).map(p => {
+  snapshot(workspaceKey) {
+    const local = Object.values(this.store.state.projects);
+    const projects = (workspaceKey ? local.filter(p => require('./service-registry.cjs').keyOf(p.workspace) === workspaceKey) : local).map(p => {
       const connections = Object.entries(p.bindings || {}).map(([key, b]) => {
         const id = `${p.id}/${key}/${b.clientId}`, contact = this.contacts.get(id), observation = this.probes.get(id);
         // [AI-added] 2026-09-17 11:46
@@ -175,7 +176,7 @@ class Monitor extends EventEmitter {
           usage: a.usage || a.observedUsage || null, usageStatus: require('./usage.cjs').observation(a) })) }));
       const alerts = [];
       for(const b of Object.values(p.reviewStages||{}))if(!require('./stage-review.cjs').ended(b)&&(b.error||b.wakeNotice?.error))alerts.push({code:'stage_attention',roundId:b.id,message:clean(b.error||b.wakeNotice.error)});
-      const dispatch=require('./maintenance.cjs').dispatchStatus(this.d);
+      const dispatch=require('./maintenance.cjs').dispatchStatus(this.d,p.id);
       if(dispatch.blocked && !p.completedAt && !p.archivedAt)alerts.push({code:'dispatch_blocked',message:clean(dispatch.reason)});
       if (p.paused) alerts.push({ code: 'paused', message: '项目暂停，后续调度停止' });
       if (p.startup?.state === 'waiting' && !p.goals) alerts.push({ code: 'startup', message: '等待大脑完成启动门禁' });

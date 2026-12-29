@@ -43,6 +43,7 @@ async function configure(wake, identity, input = {}, complete) {
   try {
     plan = await prepare(wake, {...identity,workspace:project.workspace,sessionId:binding.sessionId}, input, binding);
   } catch (error) {
+    if (wake.stopped || desktop.d?.stopping) throw Error('Service stopping');
     const b = desktop.assertBinding(identity);
     if (JSON.stringify(b) !== expected) throw Error('Connection changed during host verification; retry resume');
     const reason = (provider ? provider + ': ' : '') + detail(error);
@@ -52,6 +53,7 @@ async function configure(wake, identity, input = {}, complete) {
     });
     return {mode:'attention',provider,nextAction:'attention',error:reason,nextInstruction:reason};
   }
+  if (wake.stopped || desktop.d?.stopping) throw Error('Service stopping');
   if (JSON.stringify(desktop.assertBinding(identity)) !== expected) throw Error('Connection changed during host verification; retry resume');
   return desktop.store.transaction(() => {
     if (desktop.store.state.projects[identity.projectId].completedAt) return {mode:'stopped',...desktop.nextStep(identity)};

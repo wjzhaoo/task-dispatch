@@ -55,7 +55,9 @@ async function fixture(t, prefix) {
 }
 // [AI-added] 2026-09-19 00:40
 test('catalog gateway guards, ensures, forwards overview/events/commands and streams snapshot', async t => {
-  const { session, headers, key } = await fixture(t, 'catalog-gateway-');
+  const { session, headers, key, target } = await fixture(t, 'catalog-gateway-');
+  const requests=[];
+  target.server.on('request',req=>requests.push(req.url));
   // Session and CSRF guards.
   assert.equal((await fetch(session.url + `/catalog/api/p/${key}/overview`)).status, 401);
   assert.equal((await fetch(session.url + `/catalog/api/p/${key}/ensure`, { method: 'POST', headers: { Cookie: session.cookie, 'Content-Type': 'application/json' } })).status, 403);
@@ -64,6 +66,7 @@ test('catalog gateway guards, ensures, forwards overview/events/commands and str
   // ensure brings/uses the project service and establishes the server-side session.
   const ensured = await fetch(session.url + `/catalog/api/p/${key}/ensure`, { method: 'POST', headers: { Cookie: session.cookie, Origin: session.url, 'X-CSRF-Token': session.csrf, 'Content-Type': 'application/json' }, body: '{}' });
   assert.equal(ensured.status, 200); assert.equal((await ensured.json()).online, true);
+  assert.deepEqual(requests,['/admin/ticket','/admin/login']);
   // overview forwards the aggregate snapshot.
   const overview = await (await fetch(session.url + `/catalog/api/p/${key}/overview`, { headers })).json();
   assert.ok(overview.projects.some(p => p.id === 'p'));
@@ -177,4 +180,74 @@ test('catalog cleanup route removes stale index entries behind the CSRF guard',a
   assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')).projects,{});
   const again=await (await fetch(session.url+'/catalog/api/cleanup-invalid',{method:'POST',headers:{Cookie:session.cookie,Origin:session.url,'X-CSRF-Token':session.csrf,'Content-Type':'application/json'},body:'{}'})).json();
   assert.deepEqual(again.removed,[]);
+});
+
+test('catalog reads shared state once per request and retains service-wide safety counters', t => {
+  const root=fs.mkdtempSync(path.resolve('tmp/catalog-shared-')),file=path.join(root,'registry.json');
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const workspaces=['p','q'].map(name=>path.join(root,name));
+  for (const dir of workspaces) fs.mkdirSync(dir);
+  atomic(path.join(root,'config.json'),{version:1});
+  const state={version:2,revision:1,events:[],projects:{
+    p:{id:'p',workspace:workspaces[0],...projectFields,tasks:{}},
+    q:{id:'q',workspace:workspaces[1],...projectFields,tasks:{
+      T:{id:'T',...taskFields(),state:'running',attempts:[{id:'a',role:'worker',contractRevision:1,claimedBy:'c'}]}
+    }}
+  }};
+  atomic(path.join(root,'state.json'),state);
+  registry.register(root,workspaces,{file});
+  const read=t.mock.method(registry,'stateAt');
+  const view=()=>require('../runtime/catalog-console.cjs').projectView({file});
+  assert.deepEqual(view().map(p=>[p.taskCount,p.inFlight,p.unclaimed]),[[0,1,1],[1,1,1]]);
+  assert.equal(read.mock.callCount(),1);
+  state.projects.q.tasks={};
+  atomic(path.join(root,'state.json'),state);
+  assert.ok(view().every(p=>p.taskCount===0 && p.inFlight===0 && p.unclaimed===0));
+  assert.equal(read.mock.callCount(),2);
+});
+
+test('gateway uses a local workspace snapshot and resumes from a valid Last-Event-ID only',async t=>{
+  const {target,session,headers,key}=await fixture(t,'catalog-cursor-');
+  const other=path.join(target.store.root,'..','sibling');
+  fs.mkdirSync(other);
+  target.dispatcher.addProject({id:'other',workspace:other,mode:'desktop'});
+  const base=session.url+'/catalog/api/p/'+key+'/';
+  const local=await (await fetch(base+'overview?workspaceKey='+key,{headers})).json();
+  assert.deepEqual(local.projects.map(p=>p.id),['p']);
+  const full=await (await fetch(base+'overview',{headers})).json();
+  assert.ok(full.projects.some(p=>p.id==='other'));
+  const before=target.monitor.sequence;
+  target.monitor.record('sent_once',{projectId:'p'});
+  target.monitor.record('missed_event',{projectId:'p'});
+  async function resume(last) {
+    const response=await fetch(base+'stream?cursor='+before+'&instanceId='+local.instanceId+'&workspaceKey='+key,
+      {headers:{...headers,'Last-Event-ID':last},signal:AbortSignal.timeout(5000)});
+    assert.equal(response.status,200);
+    const reader=response.body.getReader(), decoder=new TextDecoder();
+    let text='';
+    try {
+      while(!text.includes('event: snapshot') || !text.endsWith('\n\n')){
+        const part=await reader.read();assert.equal(part.done,false);
+        text+=decoder.decode(part.value,{stream:true});
+      }
+    } finally { await reader.cancel(); }
+    assert.doesNotMatch(text,/event: reset|"id":"other"/);
+    assert.match(text,/missed_event/);
+    return text;
+  }
+  assert.doesNotMatch(await resume(String(before+1)),/sent_once/);
+  for(const invalid of ['999999999999999999','no-id','-1']) assert.match(await resume(invalid),/sent_once/);
+});
+
+test('gateway authentication failure cannot start or replace a running service',async t=>{
+  const {target}=await fixture(t,'catalog-auth-');
+  const root=target.store.root, token=path.join(root,'admin-token');
+  const wizard=require('../runtime/wizard.cjs');
+  const start=t.mock.method(wizard,'start',()=>{throw Error('unexpected startup');});
+  const original=fs.readFileSync(token);
+  try{
+    fs.writeFileSync(token,'intentionally-wrong-token');
+    await assert.rejects(require('../runtime/catalog-console.cjs').gatewayLogin({dataRoot:root}),/需要本地启动器/);
+    assert.equal(start.mock.callCount(),0);
+  }finally{fs.writeFileSync(token,original);}
 });

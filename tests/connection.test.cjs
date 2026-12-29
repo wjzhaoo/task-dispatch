@@ -137,3 +137,27 @@ test('readable desktop identifiers remain valid for a Chinese project directory'
   assert.match(workspaceKey(workspace),/^[a-z0-9-]+-[a-f0-9]{8}$/);
   assert.match(desktopProjectId(workspace),/^desktop-[a-z0-9-]+-[a-f0-9]{8}$/);
 });
+
+test('catalog and CLI setup serialize ignore updates and never overwrite an existing or shared file',t=>{
+  fs.mkdirSync(path.resolve('tmp'),{recursive:true});
+  const workspace=fs.mkdtempSync(path.resolve('tmp/setup-ownership-'));
+  t.after(()=>fs.rmSync(workspace,{recursive:true,force:true}));
+  const roots=require('../runtime/core/data-root.cjs'),root=roots.projectDataRoot(workspace);
+  const ignore=path.join(workspace,'.task-dispatch','.gitignore');
+  fs.mkdirSync(root,{recursive:true});
+  const existing='# 保留原有说明\r\nlocal/';
+  fs.writeFileSync(ignore,existing);
+  require('../runtime/core/exclusive-record.cjs').withExclusiveUpdate(path.join(root,'layout'),()=>{
+    assert.throws(()=>roots.ensureProjectLayout(workspace),/占用/);
+    assert.equal(fs.readFileSync(ignore,'utf8'),existing);
+  });
+  assert.equal(roots.ensureProjectLayout(workspace),root);
+  const text=fs.readFileSync(ignore,'utf8');
+  assert.ok(text.startsWith(existing+'\r\n'));assert.ok(text.endsWith('runtime/\r\n'));
+  const time=fs.statSync(ignore).mtimeMs;
+  roots.ensureProjectLayout(workspace);
+  assert.equal(fs.statSync(ignore).mtimeMs,time);
+  fs.linkSync(ignore,path.join(workspace,'shared'));
+  assert.throws(()=>roots.ensureProjectLayout(workspace),/unshared/);
+  assert.equal(fs.readFileSync(ignore,'utf8'),text);
+});

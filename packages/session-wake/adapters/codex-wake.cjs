@@ -19,6 +19,8 @@ class CodexWake {
     const lines=require('node:readline').createInterface({input:fs.createReadStream(file,{encoding:'utf8'}),crlfDelay:Infinity});
     let verified=false, turnId;
     for await(const line of lines){
+      // Skip event payloads. A JSON escape could be part of the type itself.
+      if(!line.includes('"session_meta"') && !line.includes('"turn_context"') && !line.includes('\\u'))continue;
       let row;try{row=JSON.parse(line);}catch{continue;}
       if(row.type==='session_meta')verified=row.payload?.id===threadId && sameWorkspace(workspace,row.payload.cwd);
       if(row.type==='turn_context' && typeof row.payload?.turn_id==='string')turnId=row.payload.turn_id;

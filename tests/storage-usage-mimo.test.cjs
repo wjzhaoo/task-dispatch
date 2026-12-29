@@ -26,6 +26,41 @@ function fixture(t) {
   }
   return {root,workspace,store,d,desktop,worker,brain,reviewer,projectId,add,step,task,submit};
 }
+test('capacity accounts for the candidate in the same traversal and preserves exact budget checks',t=>{
+ const x=fixture(t),a=path.join(x.d.artifacts,'candidate','tree');
+ fs.mkdirSync(a,{recursive:true});
+ fs.writeFileSync(path.join(a,'file'),'12345');
+ const original=fs.readdirSync;
+ let visits=0;
+ fs.readdirSync=function(dir,...args){if(dir===a)visits++;return original.call(this,dir,...args);};
+ try {
+  assert.equal(x.d.checkStorage(7,'candidate',3),22);
+  assert.equal(visits,1);
+ } finally {fs.readdirSync=original;}
+ x.store.change(s=>{s.storagePolicy={maxBytes:26};});
+ assert.throws(()=>x.d.checkStorage(7,'candidate',3),/stored=5, reserved=0, required=22/);
+ fs.writeFileSync(path.join(a,'file'),'1234');
+ assert.equal(x.d.checkStorage(7,'candidate',3),19);
+ assert.throws(()=>x.d.checkStorage(0,'missing'),/Missing candidate/);
+ x.d.storageReservations.set('other',4);
+ assert.throws(()=>x.d.checkStorage(7,'candidate',3),/reserved=4/);
+});
+
+test('snapshot totals exclude ignored data and evidence generation cannot change review inputs',t=>{
+ const x=fixture(t);
+ fs.mkdirSync(path.join(x.workspace,'tmp'));
+ fs.writeFileSync(path.join(x.workspace,'tmp','ignored.txt'),'ignored');
+ let total;
+ snapshots.snapshot(x.workspace,x.d.artifacts,{},bytes=>{total=bytes;});
+ assert.equal(total,6);
+ const before=snapshots.manifest(x.workspace,{});
+ fs.mkdirSync(path.join(x.workspace,'.dispatch-evidence'));
+ fs.writeFileSync(path.join(x.workspace,'.dispatch-evidence','check.json'),'{}');
+ assert.ok(snapshots.reviewEvidence(x.workspace,{},before)['.dispatch-evidence/check.json']);
+ fs.writeFileSync(path.join(x.workspace,'README.md'),'tampered');
+ assert.throws(()=>snapshots.reviewEvidence(x.workspace,{},before),/candidate changed/);
+});
+
 test('snapshot limits diagnose path; project exclusions and raised limits preserve code',t=>{
   const x=fixture(t);fs.mkdirSync(path.join(x.workspace,'data'));fs.writeFileSync(path.join(x.workspace,'data','asset.bin'),Buffer.alloc(80));
   assert.throws(()=>snapshots.manifest(x.workspace,{maxFileBytes:40,maxTotalBytes:100}),/data\/asset.bin.*file=80/);
@@ -96,7 +131,7 @@ test('cleanup preview protects unfinished/shared refs, retains reports and rejec
   assert.ok(fs.existsSync(path.join(x.store.root,'artifacts/old')));
   assert.throws(()=>maintenance.safeTarget(x.store.root,'artifacts/../outside'));
 });
-test('automatic cleanup reclaims settled caches beside running work while preserving evidence and retention',t=>{
+test('cleanup defers while work is outstanding, then reclaims eligible caches preserving evidence and retention',t=>{
   const x=fixture(t), now=Date.parse('2026-09-15T00:00:00Z');
   assert.equal(maintenance.policy().automatic,true);
   assert.equal(maintenance.policy({automatic:false}).automatic,false);
@@ -124,7 +159,19 @@ test('automatic cleanup reclaims settled caches beside running work while preser
   for(const rel of ['artifacts/old','artifacts/recovery','artifacts/rejected','validations/running/tree','validations/uncertain/tree','validations/validating/tree'])assert.ok(!selected.includes(rel),rel);
   for(const rel of ['reviews/recent','reviews/latest'])assert.ok(selected.includes(rel),rel);
   x.d.active.set(x.projectId,{});assert.deepEqual(entries(),[]);x.d.active.delete(x.projectId);
-  const preview=maintenance.plan(x.d,now);maintenance.apply(x.d,preview.previewId,now);
+  const pending=maintenance.plan(x.d,now);
+  assert.equal(maintenance.apply(x.d,pending.previewId,now,true),null);
+  assert.throws(()=>maintenance.apply(x.d,pending.previewId,now),/暂缓/);
+  assert.ok(fs.existsSync(path.join(x.store.root,'validations/old/tree')));
+  x.store.change(s=>{
+    for(const project of Object.values(s.projects))for(const task of Object.values(project.tasks)){
+      if(['running','uncertain'].includes(task.state))task.state='blocked';
+      for(const attempt of task.attempts)attempt.settled=true;
+    }
+  });
+  assert.throws(()=>maintenance.apply(x.d,pending.previewId,now),/changed/);
+  const preview=maintenance.plan(x.d,now);
+  assert.ok(maintenance.apply(x.d,preview.previewId,now,true).removed.includes('validations/old/tree'));
   assert.ok(fs.existsSync(path.join(x.store.root,'validations/old/report.json')));
   assert.ok(!fs.existsSync(path.join(x.store.root,'validations/old/tree')));
   assert.ok(fs.existsSync(path.join(x.workspace,'README.md')));

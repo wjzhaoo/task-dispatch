@@ -40,14 +40,17 @@ function projectMetadataFile(workspace, home) {
 }
 function register(root, workspaces = [], { file, home } = {}) {
   if (!file && !home && process.env.NODE_TEST_CONTEXT) return null;
-  const target = path.resolve(file || registryFile(systemIndexRoot(home))), resolved = assertServiceRoot(root, home), now = new Date().toISOString();
-  const value = readRegistry(target);
+  const target = path.resolve(file || registryFile(systemIndexRoot(home))), resolved = assertServiceRoot(root, home);
+  return require('./exclusive-record.cjs').withExclusiveUpdate(target, () => registerLocked(target, resolved, workspaces, file, home));
+}
+function registerLocked(target, resolved, workspaces, file, home) {
+  const value = readRegistry(target), now = new Date().toISOString();
   const id = keyOf(resolved), previous = value.services[id] || {};
   const normalized = [...new Set([...(previous.workspaces || []), ...workspaces].filter(v => typeof v === 'string' && path.isAbsolute(v)).map(v => path.resolve(v)))];
   value.services[id] = { root: resolved, workspaces: normalized, registeredAt: previous.registeredAt || now, seenAt: now };
   let state; try { state = stateAt(resolved); } catch { state = null; }
   for (const workspace of normalized) {
-    const project = Object.values(state?.projects || {}).find(item => pathKey(item.workspace) === pathKey(workspace));
+    const project = Object.values(state?.projects || {}).find(item => typeof item?.workspace === 'string' && pathKey(item.workspace) === pathKey(workspace));
     const projectKey = keyOf(workspace), old = value.projects[projectKey] || {};
     value.projects[projectKey] = { projectId: project?.id || old.projectId, workspace, dataRoot: resolved, registeredAt: old.registeredAt || now, seenAt: now };
   }
@@ -112,6 +115,10 @@ function catalog({ file, home } = {}) {
 // online are reported as kept instead of being removed.
 function pruneInvalid({ file, home } = {}) {
   const target = path.resolve(file || registryFile(systemIndexRoot(home)));
+  if ((!file && !home && process.env.NODE_TEST_CONTEXT) || !fs.existsSync(target)) return {removed:[],kept:[]};
+  return require('./exclusive-record.cjs').withExclusiveUpdate(target, () => pruneLocked(target, file, home));
+}
+function pruneLocked(target, file, home) {
   const removed = [], kept = [], reported = new Set();
   const note = (list, workspace, dataRoot) => {
     const id = pathKey(workspace) + '|' + pathKey(dataRoot);

@@ -92,7 +92,8 @@ async function prepare({workspace,artifacts,artifactId,artifactHash,root,config,
  const report={artifactId,artifactHash,cwd,dependencies:{mode:cfg.dependencies,hash,lockHash:before['package-lock.json'].hash},checks:[],outputs:cfg.outputs,omittedFiles:Object.keys(original.files).filter(omitted),omittedChangedFiles:changedFiles.filter(omitted)};
  for(const args of cfg.checks){
   const r=await runner(args,cwd,cfg.timeoutMs,signal,onProcess);report.checks.push(r);
-  atomic(path.join(root,'report.json'),report);
+  try { atomic(path.join(root,'report.json'),report); }
+  catch (error) { if(r.interrupted)error.uncertain=true;throw error; }
   if(r.interrupted){const e=Error('Validation interrupted; confirm test subprocesses stopped before retry');e.uncertain=true;throw e;}
   // [AI-added] 2026-09-22 09:20: Keep the complete diagnostic on disk and bound the displayed error.
   const changed=unchanged(before,cwd,cfg.outputs,original.policy);
@@ -109,7 +110,8 @@ function prepareIsolated(options){
   const abort=()=>worker.postMessage({abort:true});signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
   const cleanup=()=>signal?.removeEventListener('abort',abort);
   worker.on('message',m=>{if(m.pid){try{onProcess?.(m.pid);}catch(e){abort();}}else if(m.result){complete=true;resolve(m.result);}else if(m.error){complete=true;const e=Error(m.error);e.uncertain=m.uncertain;reject(e);}});
-  worker.on('error',e=>{complete=true;reject(e);});worker.on('exit',()=>{cleanup();if(!complete){const e=Error('Validation worker exited without result');e.uncertain=true;reject(e);}});
+  // A worker crash does not prove that its npm child has exited.
+  worker.on('error',e=>{complete=true;e.uncertain=true;reject(e);});worker.on('exit',()=>{cleanup();if(!complete){const e=Error('Validation worker exited without result');e.uncertain=true;reject(e);}});
  });
 }
 if(!require('node:worker_threads').isMainThread){

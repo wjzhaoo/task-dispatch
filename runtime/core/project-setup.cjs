@@ -32,12 +32,15 @@ function validate(input) {
   return { commandId: input.commandId, workspace, title, objective, ...(input.workers !== undefined ? { workers: workers(input.workers) } : {}), startMode };
 }
 const fingerprint = setup => sha(JSON.stringify(setup));
+function invitationMap(selected, existing = {}) {
+  const keys = ['brain', 'reviewer', ...selected.map(w => bindingKey({ role: 'worker', workerId: w.workerId }))];
+  return Object.fromEntries(keys.map(key => [key, existing[key] || randomUUID()]));
+}
 function fields(input) {
   const setup = validate(input), selected = setup.workers || defaultWorkers();
-  const keys = ['brain', 'reviewer', ...selected.map(w => bindingKey({ role: 'worker', workerId: w.workerId }))];
   const value = { title: path.basename(setup.workspace), objective: setup.objective,
     staffing: staffing({ rationale: '用户在 Web 管理端配置的成员与职责', workers: selected }),
-    webSetup: { commandId: setup.commandId, fingerprint: fingerprint(setup), createdAt: new Date().toISOString(), invitations: Object.fromEntries(keys.map(key => [key, randomUUID()])) },
+    webSetup: { commandId: setup.commandId, fingerprint: fingerprint(setup), createdAt: new Date().toISOString(), invitations: invitationMap(selected) },
     goals: {}, goalQueue: [], activeGoalId: null };
   goals.add(value, setup, fingerprint(setup));
   return value;
@@ -91,7 +94,8 @@ function team(desktop, p) {
     else if ((!b.wake && (!b.provider || continuationMode(b.provider) !== 'wait')) || (member.role !== 'worker' && !b.wake)) { state = 'configuring'; message = '已绑定，等待配置续接'; }
     else if ((p.startup?.state !== 'started' || (p.goals && !p.activeGoalId)) && b.wake && !b.armed) { state = 'configuring'; message = '已绑定，请在原会话继续待命'; }
     else if (member.role === 'reviewer' && !require('./pre-review.cjs').online(desktop.d, p)) { state = 'configuring'; message = '请在原初审会话恢复续接'; }
-    return { ...member, state, message, connected: !!b, provider: b?.provider || null };
+    return { ...member, state, message, connected: !!b, provider: b?.provider || null,
+      ...(!b && p.webSetup ? {joinPlatforms:require('./invitations.cjs').joinPlatforms(member.role)} : {}) };
   });
   const ready = rows.filter(row => row.state === 'ready').length;
   let canConfigure = !!p.webSetup && !p.archivedAt && !p.completedAt;
@@ -108,9 +112,16 @@ function configureTeam(desktop, projectId, input) {
     const b = p.bindings?.[bindingKey({ role: 'worker', workerId: w.workerId })];
     if (b && !supports(b, w.capability)) throw Error('已有执行员能力不匹配，请先使用显式改绑更新该成员');
   }
-  if(JSON.stringify(p.staffing.workers)===JSON.stringify(selected))return {ok:true,duplicate:true,workspace:p.workspace,staffing:p.staffing};
+  const keep = {...p.webSetup.invitations};
+  for (const w of selected) {
+    const old = p.staffing.workers.find(item => item.workerId === w.workerId);
+    if (!old || old.capability !== w.capability || old.responsibilities !== w.responsibilities)
+      delete keep[bindingKey({role:'worker',workerId:w.workerId})];
+  }
+  const invitations = invitationMap(selected, keep);
+  if(JSON.stringify(p.staffing.workers)===JSON.stringify(selected) && JSON.stringify(invitations)===JSON.stringify(p.webSetup.invitations))return {ok:true,duplicate:true,workspace:p.workspace,staffing:p.staffing};
   const value = staffing({ rationale: '用户在 Web 管理端调整团队', workers: selected });
-  desktop.store.change(s => { s.projects[projectId].staffing = value; desktop.store.event(s, 'staffing_assessed', { projectId }); });
+  desktop.store.change(s => { s.projects[projectId].staffing = value; s.projects[projectId].webSetup.invitations = invitations; desktop.store.event(s, 'staffing_assessed', { projectId }); });
   return { ok: true, workspace:p.workspace, staffing: value };
 }
 function invitation(desktop, p, root, key) {
@@ -118,7 +129,9 @@ function invitation(desktop, p, root, key) {
   if (!member) throw Error('成员不在当前配置中');
   if (!p.webSetup || p.archivedAt || p.completedAt) throw Error('请在活动的 Web 创建项目中邀请成员');
   if (member.connected) throw Error('成员已绑定；请在原会话续接，换人请使用后台控制中的改绑邀请');
-  return require('./invitations.cjs').buildJoinInvitation({ ...member, invitationId: joinId(p, key), workspace: p.workspace, dataRoot: root,
+  const invitationId = joinId(p, key);
+  if (!invitationId) throw Error('成员缺少邀请编号，请在项目空闲时打开「调整成员」并保存配置以补齐邀请');
+  return require('./invitations.cjs').buildJoinInvitation({ ...member, invitationId, workspace: p.workspace, dataRoot: root,
     clientPath: path.resolve(__dirname, '../desktop-client.cjs'), referencePath: path.resolve(__dirname, '../../skills/task-dispatch/references/connection.md'), title: p.title });
 }
 module.exports = { validate, fields, create, team, invitation, joinId, configureTeam, defaultWorkers };

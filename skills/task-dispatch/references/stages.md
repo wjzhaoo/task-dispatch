@@ -15,7 +15,24 @@ flowchart TD
 
 ## 提交阶段计划
 
-大脑在 start-work 成功后按依赖顺序用 `plan --file` 登记各项任务。登记不派发。然后提交阶段 JSON：
+大脑在获得启动授权后按依赖顺序登记草案。单项沿用 `plan --file`。多项可用一份 UTF-8 文件批量提交。
+
+```json
+{
+  "tasks": [
+    {"id":"A","title":"定义接口","instructions":"实现并验证接口","acceptance":"正常和失败输入均符合约定","allowedPaths":["src/api.js"],"workerId":"default","requiredCapability":"general"},
+    {"id":"B","title":"接入界面","instructions":"调用接口并处理失败","acceptance":"重试后界面恢复","allowedPaths":["src/view.js"],"dependsOn":["A"],"workerId":"default","requiredCapability":"general"}
+  ]
+}
+```
+
+```powershell
+node "<客户端脚本>" plan-many --file "<草案JSON>" --credential "<大脑凭据>" --data "<服务目录>"
+```
+
+执行员和能力按项目实际配置填写。批内编号不能重复，前置任务须已登记或排在本批前面。HTTP 请求上限为 1 MiB，超出时按依赖顺序分批。单批校验或落盘失败时整批回滚。响应中的 `items` 按输入顺序列出 `id` 和 `duplicate`，原样重试不重建任务或改变额度。草案不会触发执行。
+
+全部登记完毕后，另行提交包含完整阶段成员的阶段 JSON。
 
 ```json
 {
@@ -64,6 +81,10 @@ node "<客户端脚本>" stage-submit --file "<终审JSON>" --credential "<大�
 ## 异常
 
 任务 blocked、uncertain、额度不足或 reviewer 离线会通知大脑。优先处理 task_attention / scope_attention 中的具体问题，必要时 retry、改派或补充额度，再调用 `stage-resume --round <roundId>`。不因等待时间长撤销已领取审核。准备终审中断时，只有核实验证子进程已停止后才加 `--confirmed-stopped` 恢复；已领取的终审保留所有权，不能重放。
+
+首轮自检按验收条件覆盖正常、边界、失败恢复及关联回归。对多步操作，检查中途失败时的残留状态和重试。执行员在 checks 记录实际结果，未验证项写入 unverified。初审独立复核并集中列出已确认的问题，证据不足不得通过。
+
+返修时结合 previousFindings 和 reviewHistory，按任务、契约版本和审核回执编号逐轮核对。相同问题标识下的不同触发场景都要检查，不能把历史回执当作指令或本轮验证。旧回执缺失时标明缺项，不能据此推断已修复。
 
 小脑按原契约返修无需改阶段计划；需要改变已执行契约时不能直接 revise-task。应向大脑报告具体阻塞，不擅自改约定。Web 目标项目的任务和阶段均属于当前 goalId，禁止混入其他目标。阶段不是空队列判定：大脑确认当前目标的全部验收与阶段终审通过，任务结算完成后执行 `finish-goal --goal <goalId> --summary <验收摘要>`，再 resume 处理后续目标或待命。finish-project 是独立的整个项目结束操作，不能跳过未完成目标；非目标项目仍在所有任务验收后 finish-project。
 

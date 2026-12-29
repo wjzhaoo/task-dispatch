@@ -71,3 +71,28 @@ test('dispatcher preserves candidate on environment block and retries review onl
  d.retry('p','T',false);await d.execute('p','T');
  const task=store.state.projects.p.tasks.T;assert.equal(task.state,'reviewing');assert.equal(task.artifactId,a.id);assert.equal(task.attempts.filter(a=>a.role==='worker').length,1);assert.equal(task.attempts.at(-1).validation.passed,true);assert.match(task.attempts.at(-1).delivery.prompt,/validation/);
 });
+
+test('an interrupted validation remains uncertain even if the report cannot be published',async t=>{
+ const x=fixture();
+ t.after(()=>fs.rmSync(path.dirname(x.root),{recursive:true,force:true}));
+ await assert.rejects(prepare({...x,runner:async()=>{
+   fs.mkdirSync(path.join(x.root,'report.json'));
+   return {interrupted:true,exitCode:null};
+ }}),error=>error.uncertain===true && error.name==='StorageWriteError');
+});
+
+test('a failed validation worker cannot attest that its subprocesses stopped',async t=>{
+ const workerThreads=require('node:worker_threads');
+ class FailedWorker extends require('node:events').EventEmitter {
+   constructor() {
+     super();
+     queueMicrotask(()=>{this.emit('error',Error('simulated worker error'));this.emit('exit',1);});
+   }
+ }
+ const Worker=workerThreads.Worker;
+ workerThreads.Worker=FailedWorker;
+ try {
+   await assert.rejects(require('../runtime/core/validation.cjs').prepareIsolated({}),
+     e=>e.uncertain===true && e.message==='simulated worker error');
+ } finally {workerThreads.Worker=Worker;}
+});

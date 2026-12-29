@@ -147,11 +147,15 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     if (!goals.length) list.append(element('p', '尚无目标，点击「新增目标」开始。', 'subtle'));
     goalPanel.replaceChildren(heading, list);
   }
-  const signature = JSON.stringify([team, project.connections, work.map(w => [w.connection.binding, w.phase, w.label, w.subject]), blocked]);
+  const connectionActions = project.connections?.map(c => [c.binding, c.handoverPending, c.rebindInvitation]);
+  const signature = JSON.stringify([project.id, project.workspace, team, connectionActions, work.map(w => [w.connection.binding, w.phase, w.label, w.subject, w.claimed]), blocked]);
   if (panel.dataset.signature === signature) return;
+  const choices = new Map([...panel.querySelectorAll('select[data-member]')].map(item => [item.dataset.member, item.value]));
+  const focused = document.activeElement?.dataset.member;
+  let restoreFocus;
   panel.dataset.signature = signature;
   const heading = element('div', undefined, 'panel-heading'), intro = element('div');
-  intro.append(element('h2', '项目成员'), element('p', `已就绪 ${team.ready} / ${team.total} · 后续目标直接复用，缺少的成员可以同时加入。`)); heading.append(intro);
+  intro.append(element('h2', '项目成员'), element('p', `已就绪 ${team.ready} / ${team.total} · 后续目标直接复用，请将邀请分别发给对应会话。`)); heading.append(intro);
   const configure = element('button', '调整成员'); configure.type = 'button'; configure.disabled = blocked || !team.canConfigure;
   configure.title = team.canConfigure ? '调整执行员配置' : '活动目标结束后可调整成员'; configure.onclick = () => onConfigure(project); heading.append(configure);
   const grid = element('div', undefined, 'team-grid');
@@ -173,8 +177,30 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     }
     if (member.connected) row.append(element('small', '沿用当前会话' + (member.provider ? ' · ' + member.provider : ''), 'subtle'));
     if (team.managed && !member.connected && !blocked) {
-      const invite = element('button', '复制加入邀请'); invite.type = 'button';
-      invite.onclick = async () => { invite.disabled = true; try { await onInvite(project, member); } finally { invite.disabled = false; } }; row.append(invite);
+      const select = element('select');
+      select.setAttribute('aria-label', row.querySelector('h3').textContent + '接收平台');
+      const platforms = member.joinPlatforms || [{provider:'any',label:'由接收端确认平台'}];
+      for (const {provider,label} of platforms) select.add(new Option(label, provider));
+      const key = JSON.stringify([project.workspace, project.id, member.binding, member.capability, member.responsibilities]);
+      select.dataset.member = key;
+      const prior = choices.get(key);
+      select.value = platforms.some(item => item.provider === prior) ? prior : 'any';
+      if (focused === key) restoreFocus = select;
+      const actions = element('div', undefined, 'goal-actions');
+      const copy = element('button', '复制加入邀请', 'primary'), preview = element('button', '预览');
+      copy.type = preview.type = 'button';
+      select.onchange = () => { copy.textContent = '复制加入邀请'; };
+      async function open(direct) {
+        copy.disabled = preview.disabled = select.disabled = true;
+        try {
+          const copied = await onInvite(project, member, select.value, direct);
+          copy.textContent = copied ? '已复制' : '复制加入邀请';
+        } finally { copy.disabled = preview.disabled = select.disabled = false; }
+      }
+      copy.onclick = () => open(true);
+      preview.onclick = () => open(false);
+      actions.append(copy, preview);
+      row.append(select, actions);
     }
     if (member.connected && !blocked) {
       const actions = element('div', undefined, 'goal-actions');
@@ -187,6 +213,7 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     grid.append(row);
   }
   panel.replaceChildren(heading, grid);
+  restoreFocus?.focus({preventScroll:true});
 }
 
 const taskActions = new Set(['retry', 'task-budget', 'assign', 'wake-retry', 'wake-remind', 'reset-task']);

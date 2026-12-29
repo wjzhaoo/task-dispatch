@@ -81,12 +81,31 @@ test('a submitted worker receipt and auto-repair needs_fix never raise attention
  assert.ok(x.store.state.events.some(e=>e.type==='task_attention'&&e.taskId==='T'));
 });
 
+test('a live worker blocks other alerts, including direct troubleshooting and wake delivery',async t=>{
+ const x=setup(t),id=x.worker.projectId;
+ await x.wake.bind(x.brain,{provider:'codex',threadId:'brain-thread',turnId:'turn'});
+ assert.equal(x.wake.park(x.brain).parked,true);
+ x.d.addTask(id,{id:'T2',title:'t2',instructions:'i',acceptance:'a',allowedPaths:['README.md']});x.add();
+ x.store.change(s=>{const p=s.projects[id];p.tasks.T.state='blocked';p.tasks.T2.state='running';});
+ attention.raise(x.d,id,'T','boom');
+ assert.equal(x.desktop.claim(x.brain),null);
+ const input={kind:'troubleshooting',source:'attention:'+x.task().attention.id};
+ assert.throws(()=>require('../runtime/core/brain-activities.cjs').start(x.desktop,x.brain,input),/still running/);
+ await x.wake.run();assert.equal(x.sends(),0);
+ x.store.change(s=>{const task=s.projects[id].tasks.T2;task.state='accepted';task.attempts.at(-1).settled=true;});
+ await x.wake.run();assert.equal(x.sends(),1);
+ assert.equal(x.desktop.claim(x.brain).kind,'task_attention');
+});
+
 test('attention stays claimable while another task is uncertain; brain without wake records wake:false',async t=>{
  const x=setup(t);
  x.d.addTask(x.worker.projectId,{id:'T2',title:'t2',instructions:'i',acceptance:'a',allowedPaths:['README.md']});x.add();
  x.store.change(s=>{const q=s.projects[x.worker.projectId].tasks.T;q.state='blocked';q.error='boom';});
  attention.raise(x.d,x.worker.projectId,'T','boom');
- x.store.change(s=>{s.projects[x.worker.projectId].tasks.T2.state='uncertain';});
+ // Finish the preparation microtask and model the settled attempt that
+ // normally accompanies an uncertain task after a service recovery.
+ await x.settle();
+ x.store.change(s=>{const task=s.projects[x.worker.projectId].tasks.T2;task.state='uncertain';task.attempts.at(-1).settled=true;});
  assert.ok(x.store.state.events.some(e=>e.type==='task_attention'&&e.wake===false));
  // Without the gate bypass the uncertain task would make the attention permanently unclaimable.
  const job=x.desktop.claim(x.brain);

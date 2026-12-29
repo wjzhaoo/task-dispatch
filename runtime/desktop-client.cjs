@@ -43,6 +43,8 @@ async function main() {
   start.bat status --credential "凭据文件"
   start.bat resume --credential "凭据文件"
   start.bat start-goal --goal GOAL_ID --confirmed --credential "大脑凭据文件"
+  start.bat plan-many --file "草案JSON" --credential "大脑凭据文件"
+  start.bat stage-register --file "阶段JSON" --credential "大脑凭据文件"
   start.bat finish-goal --goal GOAL_ID --summary "验收结果" --credential "大脑凭据文件"
   start.bat finish-project --credential "大脑凭据文件"
   start.bat retry --task TASK --reason "原因" --credential "大脑凭据文件"
@@ -129,8 +131,10 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   }
   if (!file) throw Error('需要 --credential 凭据文件路径；新连接默认凭据严格保存在项目内运行目录');
   if (connecting) {
-    const lockKey=require('./core/storage.cjs').sha(JSON.stringify([workspace,role,selectedWorker,sessionId||connectInvitationId||'direct']));
-    return require('./core/file-lock.cjs').withFileLock(path.join(root,'clients',lockKey+'.connect.lock'),async()=>{
+    // A session-specific key is insufficient when a user supplies the same
+    // credential path for two connections. Serialize credential publication.
+    const index=require('./core/data-root.cjs').systemIndexRoot(process.env.NODE_TEST_CONTEXT ? root : undefined);
+    return require('./core/file-lock.cjs').withFileLock(path.join(index,'client-connect.lock'),async()=>{
     const ready = await start(root, {connection:{workspace,role,workerId:selectedWorker}});
     const newClientId = () => `${require('./core/storage.cjs').workspaceKey(workspace).slice(0,41)}-${role}-${crypto.randomUUID().slice(0,8)}`;
     let credential = fs.existsSync(file) ? read(file) : { clientId: newClientId(), token: crypto.randomBytes(32).toString('hex'), role, workspace, data: root, ...(role==='worker'?{workerId:selectedWorker,capabilities:capability?[capability]:[]}:{}) };
@@ -173,7 +177,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     if (overlaps(workspace, path.resolve(file)) && !protectedLocal) throw Error('Credential inside workspace must stay under the protected .task-dispatch/runtime service directory');
     credential = {...credential,projectId:ready.connection?.projectId || require('./core/storage.cjs').desktopProjectId(workspace),provider:requestedConnectProvider,...(logicalWait&&connectInvitationId?{invitationId:connectInvitationId}:{}),...(sessionId?{sessionId}:{})};
     writeChanged(file, credential);
-    const {registration:registered,...connected} = await ready.request({ action: 'connect',provider:requestedConnectProvider,qoderDescriptorPath,turnId:option('--turn-id'),model:option('--model'),noWake:args.includes('--no-wake'),continue:args.includes('--continue'),waitLocked:fs.existsSync(path.resolve(file)+'.wait.lock'), ...credential, sessionId,
+    const {registration:registered,...connected} = await ready.request({ action: 'connect',compact:args.includes('--compact'),provider:requestedConnectProvider,qoderDescriptorPath,turnId:option('--turn-id'),model:option('--model'),noWake:args.includes('--no-wake'),continue:args.includes('--continue'),waitLocked:fs.existsSync(path.resolve(file)+'.wait.lock'), ...credential, sessionId,
       ...(recoveryRequested?{recover:true,confirmedStopped:true}:{}),
       // [AI-added] 2026-09-17 11:46
       ...(managedRebind?{managedRebind:true,rebindInvitationId:connectInvitationId}:{}),
@@ -233,7 +237,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   }
   if(command==='staff') {
     const result=await call(root,credential,{action:'staff',staffing:read(option('--file'))});
-    console.log(JSON.stringify({...result,workerInvites:result.staffing.workers.map(w=>({...w,...createInvitation('worker',result.workspace,root,{workerId:w.workerId,capability:w.capability})}))}));return;
+    console.log(JSON.stringify({...result,workerInvites:result.staffing.workers.filter(w=>!result.missingWorkerIds||result.missingWorkerIds.includes(w.workerId)).map(w=>({...w,...createInvitation('worker',result.workspace,root,{workerId:w.workerId,capability:w.capability})}))}));return;
   }
   if(command==='detach') {const targetRole=option('--role');console.log(JSON.stringify(await call(root,credential,{action:'detach',...(args.includes('--worker-id')?{workerId:selectedWorker}:{}),...(targetRole?{targetRole}:{})})));return;}
   if(command==='task-budget') {console.log(JSON.stringify(await call(root,credential,{action:'task-budget',taskId:option('--task'),additionalAttempts:Number(option('--add')),reason:option('--reason')})));return;}
@@ -272,6 +276,9 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     console.log(JSON.stringify(await call(root, credential, {...read(option('--file')),action:'closeout'})));
   } else if (command === 'progress') {
     console.log(JSON.stringify(await call(root, credential, {...read(option('--file')),action:'progress'})));
+  } else if (command === 'plan-many') {
+    const {tasks} = read(option('--file'));
+    console.log(JSON.stringify(await call(root, credential, { action: 'plan-many', tasks })));
   } else if (command === 'plan') {
     console.log(JSON.stringify(await call(root, credential, { action: 'plan', task: read(option('--file')) })));
     // [AI-added] 2026-09-22 09:20: Preflight does not claim or submit work.
@@ -291,7 +298,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     const result = read(option('--file'));
     const usageFile = option('--usage-file');
     console.log(JSON.stringify(await call(root, credential, { action: 'submit', taskId: result.taskId, attemptId: result.attemptId, result, usage: usageFile ? read(usageFile) : undefined })));
-    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, closeout, preflight, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
+    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, plan-many, closeout, preflight, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
 }
 if (require.main === module) main().catch(e => { console.error(require('./core/continuation.cjs').detail(e)); process.exitCode = 1; });
 module.exports = { call };

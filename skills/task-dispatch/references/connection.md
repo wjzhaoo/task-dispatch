@@ -4,7 +4,7 @@
 
 用户可在 Web 主页创建目标和成员配置，随后分别发送各角色首次接入邀请。按邀请内客户端绝对路径、真实平台、角色、项目与 `--join-invitation` 执行一次 `connect`；首次邀请不能覆盖另一个已绑定客户端，换人使用改绑邀请。用户已明确指定当前平台时复用其选择，不重复询问；未指定时仍由接收端确认，不猜测平台或会话。
 
-返回 `peerSetupManagedBy: web` 表示 Web 已保存 staffing 并提供全部成员邀请。大脑读取 `brief` 与 `staffing`，不重新配置团队、不派生或再次输出其他成员邀请。所有成员可同时接入。仅 wake 平台明确返回 `parked:true` 后可结束本回合等待唤醒；wait 平台必须执行回执的 `nextCommand` 持续等待，不能以接入成功或口头等待结束回合。按回执补充缺项，禁止通过反复 status 或重复连接等待其他成员。
+返回 `peerSetupManagedBy: web` 表示 Web 已保存 staffing 并提供全部成员邀请。大脑读取 `brief` 与 `staffing`，不重新配置团队、不派生或再次输出其他成员邀请。各端按邀请接入。仅 wake 平台明确返回 `parked:true` 后可结束本回合等待唤醒；wait 平台必须执行回执的 `nextCommand` 持续等待，不能以接入成功或口头等待结束回合。按回执补充缺项，禁止通过反复 status 或重复连接等待其他成员。
 
 Web 默认“大脑＋初审端＋一名执行员”，创建表单将编号、能力与职责收进高级设置。创建目标后只保存，不提前授权；所有成员就绪后，用户在 Web 点击「开始」并确认，或由大脑按用户明确指令执行 `start-goal --goal <goalId> --confirmed`，才执行或入队。未就绪的开始请求会被拒绝，后续接入也不会补启动。新增目标复用项目及绑定，只邀请缺少成员，不改变当前目标的阶段、验收和团队。团队只能在没有活动目标时调整。
 
@@ -82,14 +82,14 @@ node "<client>" status --credential "<credential>" --data "<data>"
 
 1. brain 使用 connect/resume 返回的状态和 job，避免重复派发已有任务；仅缺少必要上下文时查询 status。将已授权工作按任务模板拆分，用 `plan` 提交；worker 不能派单。
 2. 用 `claim` 领取正式任务，按返回的身份、工作目录和提示执行，使用 `submit` 提交实际结果。
-3. 实际执行 `resume --seconds 60`，由脚本选择 `park` 或有界 `wait`。wait 平台超时回执仍带 `nextAction: resume` 和可直接执行的 `nextCommand`，立即继续执行；`idle:true`、等待用户开始、空队列和项目暂停均不是结束理由。工具返回进程会话 ID 时续等同一个进程，不并行启动新等待；工具超时至少 90 秒。收到 job 后处理、submit，再 resume；只有 `completed:true`、用户明确停止或真实权限/连接错误才退出等待并说明原因。
+3. 按最外层 nextAction 执行。setup-peers 仅补缺席成员或团队配置。standby 且 parked:true 时结束当前回合。仅等待型或要求续接的回执才执行 `resume --seconds 60`。wait 平台超时回执仍带 `nextAction: resume` 和可直接执行的 `nextCommand`，立即继续执行；`idle:true`、等待用户开始、空队列和项目暂停均不是结束理由。工具返回进程会话 ID 时续等同一个进程，不并行启动新等待；工具超时至少 90 秒。收到 job 后处理、submit，再 resume；只有 `completed:true`、用户明确停止或真实权限/连接错误才退出等待并说明原因。
 4. 暂停、阻塞或预算耗尽时报告原因；项目完成时结束。不要为查询进度启动模型轮询。
 
 服务状态优先于聊天中的任务清单；`submitted` 不是审核通过。恢复时直接 resume 领取原尝试，按返回 job 继续，不能重复实现。
 
 ## 自动待命与调度告警
 
-非 Web 目标项目由用户在大脑会话说一次“开始”；大脑据此执行 `start-work --confirmed`，其他角色接入后自动待命，无需再次确认开始。connect 成功配置唤醒后会实际 park，返回 `parked:true` 即可结束回合；若返回 job，立即处理，不丢弃。wait 平台按 nextInstruction 实际 resume，attention 必须报告具体缺项。大脑同样配置唤醒和待命，登记阶段后按回执继续，返回 parked:true 即已待命。Codex 自动从精确匹配的本会话日志读取真实 turnId；无法核实才要求显式提供。
+非 Web 目标项目由用户在大脑会话说一次“开始”；大脑据此执行 `start-work --confirmed`，其他角色接入后自动待命，无需再次确认开始。connect 成功配置唤醒后会实际 park，最外层为 standby 且返回 `parked:true` 即可结束回合；若返回 job，立即处理，不丢弃。wait 平台按 nextInstruction 实际 resume，attention 必须报告具体缺项。大脑同样配置唤醒和待命，登记阶段后按回执继续，返回 parked:true 即已待命。Codex 自动从精确匹配的本会话日志读取真实 turnId；无法核实才要求显式提供。
 
 `plan` 成功只表示入队，不能宣称对方已收到。核对 `dispatch.blocked/reason`、任务 attempt、wakeNotice 和 claim；存储阻塞必须向用户报告，管理台顶部和异常列表同时显示。清理缓存可双击仓库根目录 `清理缓存.bat`，自定义服务目录追加 `--data "服务目录"`，只预览追加 `--preview`。只删除当前保留策略允许清理的服务缓存；不会删除源工程、连接或任务。若剩余数据仍超限，明确报告仍阻塞。
 

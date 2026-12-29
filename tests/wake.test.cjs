@@ -37,6 +37,33 @@ test('wake binding rejects explicit provider auto before adapter selection',asyn
  assert.equal(selected,false);
 });
 
+test('committed delivery bypasses the periodic interval once, without waking on progress or rollback',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);
+ x.wake.next=Infinity;
+ x.store.onCommit=(state,previous)=>x.wake.committed(state,previous);
+ x.add();
+ const wait=()=>new Promise(resolve=>setImmediate(resolve));
+ await wait();await x.wake.busy;
+ assert.equal(x.sends(),1);
+ assert.equal(x.run().wakeNotice.status,'sent');
+ for(let i=0;i<3;i++)x.store.change(s=>{s.projects[x.identity.projectId].label=i;});
+ assert.throws(()=>x.store.transaction(()=>{x.store.state.projects[x.identity.projectId].paused=true;throw Error('rollback');}),/rollback/);
+ await wait();assert.equal(x.sends(),1);assert.equal(x.wake.pending.size,0);
+ await x.wake.close();
+});
+
+test('queued wake rechecks pause, settlement and service close before sending',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);
+ x.store.onCommit=(state,previous)=>x.wake.committed(state,previous);
+ x.add();x.d.pause(x.identity.projectId,true);
+ await new Promise(resolve=>setImmediate(resolve));await x.wake.busy;assert.equal(x.sends(),0);
+ x.d.pendingSettlements.set('receipt',{projectId:x.identity.projectId});
+ x.d.pause(x.identity.projectId,false);
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(x.sends(),0);
+ x.d.pendingSettlements.clear();x.wake.tick();await x.wake.close();
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(x.sends(),0);
+});
+
 test('park does not poll models; sends once only after target idle, claim disarms',async t=>{
  const x=setup(t);await x.bind();assert.equal(x.wake.park(x.identity).parked,true);
  assert.match(x.store.state.projects[x.identity.projectId].bindings.worker.armedAt,/^\d{4}-/);
@@ -171,17 +198,26 @@ test('a reminder the host never recorded stalls with an actionable reason',async
 });
 
 // [AI-added] 2026-09-17 20:23: A hung host API call must not retain Wake.busy forever.
-test('hung host reads time out and a later cycle can deliver the same attempt',async t=>{
- const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();x.d.tick();const healthy=x.adapter.read;x.wake.readTimeoutMs=20;x.adapter.read=()=>new Promise(()=>{});
+test('a read timeout frees the scheduler but the host stays locked until the adapter actually settles',async t=>{
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();x.d.tick();const healthy=x.adapter.read;x.wake.readTimeoutMs=40;let finish;x.adapter.read=()=>new Promise(resolve=>{finish=resolve;});
  await x.wake.run();assert.match(x.run().wakeNotice.error,/Host read timed out/);assert.equal(x.sends(),0);
- x.adapter.read=healthy;await x.wake.run();assert.equal(x.sends(),1);assert.equal(x.run().wakeNotice.status,'sent');
+ let reads=0;x.adapter.read=async()=>{reads++;return healthy();};
+ await x.wake.run();assert.equal(reads,0);assert.equal(x.sends(),0);
+ assert.equal(x.wake.hostGate.timedOut,true);
+ finish();await new Promise(resolve=>setImmediate(resolve));
+ x.wake.readTimeoutMs=1000;await x.wake.run();
+ assert.equal(reads,1);assert.equal(x.sends(),1);assert.equal(x.run().wakeNotice.status,'sent');
 });
 
 // [AI-added] 2026-09-17 20:23: A timed-out send is uncertain and never blindly repeated.
 test('hung host sends time out as uncertain without freezing later wake ticks',async t=>{
- const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();x.d.tick();x.wake.sendTimeoutMs=20;x.adapter.send=()=>new Promise(()=>{});
+ const x=setup(t);await x.bind();x.wake.park(x.identity);x.add();x.d.tick();x.wake.sendTimeoutMs=40;let finish;x.adapter.send=()=>new Promise(resolve=>{finish=resolve;});
  await x.wake.run();assert.equal(x.run().wakeNotice.status,'uncertain');assert.match(x.run().wakeNotice.error,/Host send timed out/);
  await x.wake.run();assert.equal(x.run().wakeNotice.status,'uncertain');
+ assert.equal(x.d.work.hostWrites,1);
+ finish({});await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(x.d.work.hostWrites,0);
+ assert.equal(x.run().wakeNotice.status,'uncertain');
 });
 
 test('reachable MiMo reviewer stays online and a transient wrong-workspace read does not revoke ownership',async t=>{
@@ -198,4 +234,24 @@ test('reachable MiMo reviewer stays online and a transient wrong-workspace read 
  await wake.run();assert.equal(pre.online(x.d,x.store.state.projects[identity.projectId]),true);
  x.d.reviewerPresence.get(identity.projectId).at=0;cwd='X:/wrong';
  await wake.run();assert.equal(pre.online(x.d,x.store.state.projects[identity.projectId]),true);
+});
+
+test('waiting for authorization avoids repeat reviewer probes, retaining the restart check',async t=>{
+ const x=setup(t),id=x.identity.projectId,workspace=x.store.state.projects[id].workspace;
+ x.store.change(s=>{s.projects[id].startup={state:'waiting'};});
+ x.desktop.attach({workspace,role:'reviewer',clientId:'reviewer123',token:'b'.repeat(64),sessionId:'review-session'});
+ const reviewer=x.desktop.authenticate('b'.repeat(64));
+ let calls=0;
+ const adapter={read:async()=>{calls++;return {thread:{id:'review-session',cwd:workspace,status:{type:'idle'}},turns:[]};}};
+ const wake=new Wake(x.desktop,adapter);
+ await wake.bind(reviewer,{provider:'codex',threadId:'review-session',turnId:'current'});
+ assert.equal(wake.park(reviewer).parked,true);
+ await wake.run();await wake.run();assert.equal(calls,1);
+ x.d.reviewerPresence.clear();
+ const restarted=new Wake(x.desktop,adapter);
+ await restarted.run();await restarted.run();assert.equal(calls,2);
+ assert.equal(require('../runtime/core/pre-review.cjs').online(x.d,x.store.state.projects[id]),true);
+ x.store.change(s=>{s.projects[id].startup={state:'started'};});
+ await restarted.run();assert.equal(calls,3);
+ await wake.close();await restarted.close();
 });

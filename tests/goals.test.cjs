@@ -177,6 +177,12 @@ test('blocked goals hold the queue; tasks and stages cannot be registered agains
   assert.equal(x.p().goals[x.first.goalId].state, 'blocked'); assert.equal(x.p().activeGoalId, x.first.goalId);
   const task = { id: 'T', title: 'T', instructions: 'implement', acceptance: 'correct', allowedPaths: ['T.txt'], workerId: 'default', requiredCapability: 'general' };
   assert.throws(() => x.desktop.plan(x.identities.brain, { ...task, goalId: second.goalId }), /其他目标/);
+  for (const [last,reason] of [[{goalId:second.goalId}, /其他目标/],[{requiredCapability:'unknown'}, /assessed worker/]]) {
+    const before = x.store.state;
+    assert.throws(() => x.desktop.planMany(x.identities.brain, [task, {...task, id:'U', ...last}]), reason);
+    assert.equal(x.store.state, before);
+    assert.deepEqual(x.p().tasks, {});
+  }
   x.desktop.plan(x.identities.brain, task);
   assert.throws(() => stages.register(x.desktop, x.identities.brain, { goalId: second.goalId, stageId: 's', roundId: 'r', milestone: 'T', acceptance: 'correct', members: [{ taskId: 'T' }] }), /其他目标/);
   x.store.change(s => { s.projects[x.p().id].tasks.T.goalId = second.goalId; });
@@ -184,6 +190,32 @@ test('blocked goals hold the queue; tasks and stages cannot be registered agains
   x.store.change(s => { s.projects[x.p().id].tasks.T.goalId = x.first.goalId; });
   assert.throws(() => x.desktop.finishGoal(x.identities.brain, { summary: 'not complete' }), /未完成/);
   assert.equal(x.p().goals[second.goalId].state, 'queued');
+});
+
+test('new team members get stable invites, removed or changed members cannot reuse them', t=>{
+  const x=fixture(t), key='worker:extra', p=x.p();
+  const defaults=setup.defaultWorkers(), extra={workerId:'extra',capability:'strong',responsibilities:'集成测试'};
+  const configure=workers=>setup.configureTeam(x.desktop,p.id,workers);
+  const invitation=()=>setup.invitation(x.desktop,x.p(),x.store.root,key);
+  const original=setup.joinId(p,'brain');
+  configure([...defaults,extra]);
+  const first=invitation().invitationId;
+  assert.ok(first);
+  assert.equal(configure([...defaults,extra]).duplicate,true);
+  assert.equal(invitation().invitationId,first);
+  configure(defaults);
+  assert.equal(setup.joinId(x.p(),key),null);
+  configure([...defaults,extra]);
+  assert.notEqual(invitation().invitationId,first);
+  x.store.change(s=>{delete s.projects[p.id].webSetup.invitations[key];});
+  configure([...defaults,extra]);
+  assert.equal(setup.joinId(x.p(),'brain'),original);
+  const attach=joinInvitationId=>x.desktop.attach({workspace:x.workspace,role:'worker',workerId:'extra',capabilities:['strong'],
+    clientId:crypto.randomUUID(),token:crypto.randomBytes(32).toString('hex'),joinInvitationId});
+  assert.throws(()=>attach(first),/邀请无效/);
+  const current=invitation().invitationId;
+  attach(current);
+  assert.throws(()=>attach(current),/不能替换/);
 });
 
 test('idle team edits keep existing sessions; a generic default worker does not claim a strong model capability', async t => {

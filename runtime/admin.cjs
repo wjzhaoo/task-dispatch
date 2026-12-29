@@ -6,10 +6,8 @@ const crypto = require('node:crypto');
 const { atomic } = require('./core/storage.cjs');
 const { clean } = require('./core/monitor.cjs');
 const json = (res, code, data, headers = {}) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }); res.end(JSON.stringify(data)); };
-async function body(req) {
-  let text = ''; for await (const chunk of req) { text += chunk; if (Buffer.byteLength(text) > 32768) throw Error('请求超过 32 KiB'); }
-  return JSON.parse(text);
-}
+const { readJson } = require('./core/request.cjs');
+const body = req => readJson(req, 32768);
 class Admin {
   constructor({ monitor, dispatcher, desktop, token, stop, registryFile }) {
     Object.assign(this, { monitor, d: dispatcher, desktop, token, stop, registryFile });
@@ -19,19 +17,45 @@ class Admin {
     try { for (const [id, receipt] of Object.entries(JSON.parse(fs.readFileSync(this.receiptFile, 'utf8')))) this.commands.set(id, receipt); }
     catch (e) { if (e.code !== 'ENOENT') this.receiptError = '管理命令收据无法读取；控制暂不可用'; }
     this.onEvent = e => { for (const stream of this.streams) stream.send('event', e, e.sequence); };
-    this.onShutdown = () => { for (const stream of this.streams) stream.res.end(); };
+    this.onShutdown = () => {
+      clearTimeout(this.refreshTimer);
+      for (const stream of this.streams) stream.res.end();
+    };
+    // A binding commit should make the member visibly ready without waiting
+    // for a heartbeat. Coalesce adjacent writes, including standby and claim.
+    this.onChange = () => {
+      if (this.refreshTimer || !this.streams.size || monitor.closed) return;
+      this.refreshTimer = setTimeout(() => this.publish(true), 25);
+      this.refreshTimer.unref();
+    };
     monitor.on('event', this.onEvent); monitor.on('shutdown', this.onShutdown);
+    monitor.on('change', this.onChange);
     this.heartbeat = setInterval(() => {
       for (const [key, v] of this.sessions) if (v.expires < Date.now()) this.sessions.delete(key);
       for (const [key, v] of this.tickets) if (v < Date.now()) this.tickets.delete(key);
-      const snapshot = this.streams.size ? this.overview() : null;
-      for (const stream of this.streams) {
-        if (stream.expires < Date.now()) { stream.res.end(); continue; }
-        stream.send('snapshot', snapshot);
-      }
+      this.publish(false);
     }, 2000); this.heartbeat.unref();
   }
-  overview() { return require('./core/dashboard.cjs').aggregateSnapshot(this.monitor.snapshot(), this.root, { file: this.registryFile }); }
+  publish(changed) {
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    const snapshots = new Map();
+    for (const stream of this.streams) {
+      if (stream.expires < Date.now()) { stream.res.end(); continue; }
+      if (changed && (!stream.workspaceKey || stream.revision === this.monitor.store.state.revision)) continue;
+      if (!snapshots.has(stream.workspaceKey)) snapshots.set(stream.workspaceKey, this.overview(stream.workspaceKey));
+      const snapshot = snapshots.get(stream.workspaceKey);
+      stream.send('snapshot', snapshot);
+      stream.revision = snapshot.revision;
+    }
+  }
+  overview(workspaceKey) {
+    // Scope only the live service's own workspace. The aggregate API and
+    // diagnostics keep their existing read-only view of external projects.
+    const snapshot = this.monitor.snapshot(workspaceKey);
+    if (workspaceKey) return snapshot;
+    return require('./core/dashboard.cjs').aggregateSnapshot(snapshot, this.root, { file: this.registryFile });
+  }
   bearer(req) {
     const a = Buffer.from(req.headers.authorization || ''), b = Buffer.from('Bearer ' + this.token);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -173,7 +197,7 @@ class Admin {
           json(res, 200, require('./core/project-setup.cjs').invitation(this.desktop, project, this.root, url.searchParams.get('binding'))); return true;
         }
         if (url.pathname === '/admin/api/session') { json(res, 200, { csrf: session.csrf }); return true; }
-        if (url.pathname === '/admin/api/overview') { json(res, 200, this.overview()); return true; }
+        if (url.pathname === '/admin/api/overview') { json(res, 200, this.overview(url.searchParams.get('workspaceKey'))); return true; }
         if (url.pathname === '/admin/api/events') { json(res, 200, await this.monitor.history(url.searchParams)); return true; }
         if (url.pathname === '/admin/api/diagnostics') {
           const snapshot = this.overview(), projectId = url.searchParams.get('projectId');
@@ -183,7 +207,7 @@ class Admin {
         if (url.pathname === '/admin/api/stream') {
           if (this.streams.size >= 30) { json(res, 429, { error: '实时订阅数量已满' }); return true; }
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-          const stream = { res, expires: session.expires, drainTimer: null, send(type, data, id) {
+          const stream = { res, workspaceKey: url.searchParams.get('workspaceKey'), expires: session.expires, drainTimer: null, send(type, data, id) {
             if (res.destroyed || res.writableEnded) return;
             // A legitimate snapshot can exceed Node's high-water mark in one write.
             // Bound sustained backpressure, not a single large frame.
@@ -197,7 +221,9 @@ class Admin {
           const earliest = this.monitor.recent[0]?.sequence || 0;
           if (url.searchParams.get('instanceId') !== this.monitor.instanceId || cursor < earliest - 1 || cursor > this.monitor.sequence) stream.send('reset', { reason: '服务已重启或游标过期，正在重建快照' });
           else for (const e of this.monitor.recent) if (e.sequence > cursor) stream.send('event', e, e.sequence);
-          stream.send('snapshot', this.overview()); this.streams.add(stream);
+          const first = this.overview(stream.workspaceKey);
+          stream.send('snapshot', first); stream.revision = first.revision;
+          this.streams.add(stream);
           res.once('close', () => { clearTimeout(stream.drainTimer); this.streams.delete(stream); }); return true;
         }
       }
@@ -205,6 +231,6 @@ class Admin {
     } catch (e) { json(res, 400, { error: clean(e.message) }); }
     return true;
   }
-  close() { clearInterval(this.heartbeat); this.onShutdown(); this.monitor.off('event', this.onEvent); this.monitor.off('shutdown', this.onShutdown); }
+  close() { clearInterval(this.heartbeat); this.onShutdown(); this.monitor.off('event', this.onEvent); this.monitor.off('change', this.onChange); this.monitor.off('shutdown', this.onShutdown); }
 }
 module.exports = { Admin };

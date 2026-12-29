@@ -41,7 +41,8 @@ function descendants(p, taskId) {
   return [...found];
 }
 function riskyTasks(p, ids) {
-  return Object.values(p.reviewStages || {}).some(batch => batch.reviewTaskIds.some(key => ids.includes(key)))
+  return Object.values(p.brainActivities || {}).some(activity => !activity.settled && !activity.settledAt)
+    || Object.values(p.reviewStages || {}).some(batch => batch.reviewTaskIds.some(key => ids.includes(key)))
     || ids.some(key => ['running', 'reviewing', 'uncertain'].includes(p.tasks[key].state) || p.tasks[key].attempts.some(attempt => !attempt.settled));
 }
 function preview(p, input) {
@@ -63,7 +64,7 @@ function apply(admin, input) {
   if (input.action === 'delete-project' && input.confirmText !== p.id) throw Error('永久删除需要准确输入项目 ID');
   if (input.action === 'reset-task' && input.confirmText !== input.taskId) throw Error('完全重置需要准确输入任务 ID');
   if (d.active.has(p.id)) throw Error('服务仍在处理该项目，先暂停并等待当前处理结束');
-  if (admin.monitor.wake.busy) throw Error('服务正在检查或投递唤醒，请稍后重试');
+  if (admin.monitor.wake.busy || d.work.hostWrites) throw Error('服务正在检查或投递唤醒，请稍后重试');
   if (Object.keys(p.handovers || {}).length) throw Error('项目有待完成的会话交接，请先处理交接');
   const affected = input.action === 'reset-task' ? (input.resetDependents ? view.affectedTasks.map(t => t.id) : [input.taskId]) : Object.keys(p.tasks);
   const goalIds = [...new Set(affected.map(key => p.tasks[key].goalId).filter(Boolean))];
@@ -126,6 +127,7 @@ function apply(admin, input) {
       if (entry.projectId === p.id && (input.action === 'delete-project' || affected.includes(entry.taskId) || batches.some(b => b.id === entry.roundId))) d.pendingSettlements.delete(key);
     }
   }
+  d.work.refresh();
   return { message: view.message, affectedTasks: affected, ...(input.action === 'reset-task' ? { resetId, paused: true, maxAttempts: DEFAULT_LIMIT } : {}) };
 }
 module.exports = { preview, apply, descendants, recoverStandby };

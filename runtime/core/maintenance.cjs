@@ -9,11 +9,13 @@ function policy(v = {}) {
   if (typeof p.automatic !== 'boolean' || !Number.isFinite(p.retainDays) || p.retainDays < 0 || !Number.isInteger(p.keepLatestAccepted) || p.keepLatestAccepted < 1 || !Number.isSafeInteger(p.maxBytes) || p.maxBytes < 1) throw Error('Invalid storage policy');
   return p;
 }
-function size(file) {
+function size(file, measurement) {
   const st = fs.lstatSync(file);
   if (st.isSymbolicLink()) throw Error('Cleanup refuses symlink/junction: ' + file);
   if (!st.isDirectory()) return st.size;
-  return fs.readdirSync(file).reduce((n, f) => n + size(path.join(file, f)), 0);
+  const bytes=fs.readdirSync(file).reduce((n,f)=>n+size(path.join(file,f),measurement),0);
+  if(measurement?.target===file)measurement.bytes=bytes;
+  return bytes;
 }
 function safeTarget(root, relative) {
   // [AI-added] 2026-09-24 10:55: Batch validation trees live one level below the attempt.
@@ -157,7 +159,10 @@ function planV2(dispatcher, now = Date.now()) {
   const result = { revision: store.state.revision, policy: cfg, entries, sizes, totalBytes, reclaimableBytes, overBudget: totalBytes > cfg.maxBytes };
   return { ...result, previewId: sha(JSON.stringify(result)) };
 }
-function apply(dispatcher, previewId, now = Date.now()) {
+function apply(dispatcher, previewId, now = Date.now(), automatic = false) {
+  return dispatcher.work.maintenance(() => applyLocked(dispatcher, previewId, now), automatic);
+}
+function applyLocked(dispatcher, previewId, now) {
   // [AI-added] 2026-09-24 10:54: Apply the same reference-aware plan shown in the preview.
   const p = planV2(dispatcher, now);
   if (previewId !== p.previewId) throw Error('Cleanup preview changed; preview again before applying');
@@ -179,10 +184,11 @@ function apply(dispatcher, previewId, now = Date.now()) {
   dispatcher.storageStatus = { totalBytes:p.totalBytes-p.reclaimableBytes,maxBytes:p.policy.maxBytes,blocked:dispatcher.storageBlocked,checkedAt:new Date().toISOString() };
   return { removed, reclaimedBytes: p.reclaimableBytes, storage:dispatcher.storageStatus };
 }
-function dispatchStatus(dispatcher) {
+function dispatchStatus(dispatcher,projectId) {
   const storage=dispatcher.storageStatus;
   const reason=dispatcher.storageBlocked ? (storage?.error ? '存储检查失败：'+storage.error : `缓存空间超限：${((storage?.totalBytes||0)/1024**3).toFixed(2)} GiB / ${((storage?.maxBytes||0)/1024**3).toFixed(2)} GiB；任务已入队但暂停派发，请运行清理缓存.bat。`) : dispatcher.fatal?.message || (dispatcher.stopping?'调度服务正在停止':null);
-  return {blocked:!!reason,reason,storage};
+  const waiting = dispatcher.work?.reason(projectId);
+  return {blocked:!!(reason||waiting),reason:reason||waiting||null,storage};
 }
 // [AI-added] 2026-09-24 10:54: Expose the rolling-retention plan to CLI and server callers.
 module.exports = { policy, plan: planV2, apply, size, safeTarget, dispatchStatus };

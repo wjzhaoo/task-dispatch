@@ -2,7 +2,8 @@
 const {bindingKey}=require('./bindings.cjs');
 function pendingWork(p,key) {
   // [AI-added] 2026-09-22 10:20: Shared review ownership cannot expire or silently transfer.
-  if(key==='brain'&&Object.values(p.reviewStages||{}).some(b=>b.attempt&&!b.attempt.settled))return true;
+  if(key==='brain' && (Object.values(p.reviewStages||{}).some(b=>b.attempt&&!b.attempt.settled) ||
+      Object.values(p.brainActivities||{}).some(a=>!a.settled && !a.settledAt)))return true;
   return Object.values(p.tasks).some(t=>t.attempts.some(a=>!a.settled&&bindingKey(a)===key) ||
     (t.scopeRecovery&&bindingKey({role:'worker',workerId:t.scopeRecovery.workerId})===key));
 }
@@ -11,6 +12,8 @@ function replacement(next) {return {clientId:next.clientId,tokenHash:next.tokenH
 function recoverBinding(d,projectId,key,next,supersededClientId) {
   const p=d.store.state.projects[projectId],old=p?.bindings?.[key];
   if(!old||old.clientId!==next.previousClientId)throw Error('Binding changed during recovery; inspect current owner');
+  d.work.assertHandover(projectId);
+  if (pendingWork(p,key)) d.work.require(projectId);
   const attempts=[];
   if(key==='brain')for(const b of Object.values(p.reviewStages||{}))if(b.attempt&&!b.attempt.settled){if(b.attempt.claimedBy&&b.attempt.claimedBy!==old.clientId)throw Error('Batch belongs to an unexpected client');attempts.push({roundId:b.id,attemptId:b.attempt.id,claimed:b.attempt.claimedBy===old.clientId});}
   for(const t of Object.values(p.tasks))for(const a of t.attempts)if(!a.settled&&bindingKey(a)===key){
@@ -24,6 +27,11 @@ function recoverBinding(d,projectId,key,next,supersededClientId) {
       q.bindingHistory||=[];
       q.bindingHistory.push({binding:key,clientId:previous.clientId,sessionId:previous.sessionId,replacedAt:recoveredAt,recovery:true});
       q.bindings[key]=replacement(next);
+      if (key==='brain') for (const activity of Object.values(q.brainActivities||{})) {
+        if (activity.clientId!==old.clientId || activity.settledAt || activity.settled) continue;
+        activity.settled=true;activity.settledAt=recoveredAt;
+        d.store.event(s,'brain_activity_ended',{projectId,activityId:activity.id,reason:'confirmed_handover'});
+      }
       for(const item of attempts){
         const a=item.roundId?q.reviewStages[item.roundId].attempt:q.tasks[item.taskId].attempts.find(value=>value.id===item.attemptId);
         if(item.claimed){a.claimedBy=next.clientId;a.recoveredFromClientId=previous.clientId;a.recoveredAt=recoveredAt;}
@@ -38,7 +46,7 @@ function recoverBinding(d,projectId,key,next,supersededClientId) {
 }
 function finish(d,projectId) {
   const p=d.store.state.projects[projectId];
-  if(d.active.has(projectId))return;
+  if(d.active.has(projectId) || d.work.hostWrites || d.pendingSettlements.size)return;
   const ready=Object.entries(p.handovers||{}).filter(([key,next])=>!pendingWork(p,key)&&p.bindings?.[key]?.clientId===next.previousClientId);
   if(!ready.length)return;
   d.store.transaction(() => {

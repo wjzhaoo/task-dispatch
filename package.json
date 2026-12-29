@@ -7,7 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=4 tests/*.test.cjs",
+    "test": "node --test --test-concurrency=1 tests/*.test.cjs",
+    "benchmark": "node scripts/performance-benchmark.cjs",
     "verify:skill": "node scripts/verify.js",
     "start": "node runtime/desktop-client.cjs --help",
     "dashboard": "node runtime/wizard.cjs"

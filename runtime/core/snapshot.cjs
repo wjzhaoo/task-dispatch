@@ -48,7 +48,8 @@ function frozenPolicy(input) {
   if (!input || input.version !== 2 || !Array.isArray(input.taskIgnoreRules)) throw Error('Stored snapshot requires version-2 frozen taskIgnoreRules');
   return policy(input);
 }
-function manifest(root, input) {
+function manifest(root, input) { return scan(root,input).files; }
+function scan(root, input) {
   // [AI-added] 2026-09-24 14:01: Direct manifest callers also honor the workspace rule file.
   const config = workspacePolicy(root, input);
   const taskExcluded = taskignore.matcher(config.taskIgnoreRules || []);
@@ -65,27 +66,30 @@ function manifest(root, input) {
       else if (st.isFile()) {
         total += st.size;
         if (total > config.maxTotalBytes || st.size > config.maxFileBytes) throw Error(`Snapshot limit exceeded at ${rel}: file=${st.size} bytes (limit ${config.maxFileBytes}), accumulated=${total} bytes (limit ${config.maxTotalBytes}); configure project snapshot policy, no files silently omitted`);
-        result[rel] = { hash: sha(fs.readFileSync(file)), mode: st.mode & 0o777 };
+        const data = fs.readFileSync(file);
+        if (data.length !== st.size) throw Error('Workspace changed while snapshotting: ' + rel);
+        result[rel] = { hash: sha(data), mode: st.mode & 0o777 };
       } else throw Error('Unsupported file: ' + rel);
     }
   }
-  walk(root); return result;
+  walk(root); return {files:result, total};
 }
 function snapshot(root, base, input, beforeCopy) {
   // [AI-added] 2026-09-24 14:01: Both scans and the stored artifact use the same rules.
   const config = workspacePolicy(root, input);
-  const files = manifest(root, config);
+  const {files,total} = scan(root, config);
   assertNoReservedNames(files);
   const key = id(), dir = path.join(base, key), tree = path.join(dir, 'tree');
-  beforeCopy?.(Object.keys(files).reduce((n,f) => n + fs.statSync(path.join(root,f)).size,0));
+  beforeCopy?.(total);
   fs.mkdirSync(tree, { recursive: true });
   for (const [name, info] of Object.entries(files)) {
     const dest = path.join(tree, name); fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(path.join(root, name), dest); fs.chmodSync(dest, info.mode);
     if (sha(fs.readFileSync(dest)) !== info.hash) throw Error('Workspace changed while snapshotting');
   }
-  if (sha(JSON.stringify(manifest(root, config))) !== sha(JSON.stringify(files))) throw Error('Workspace changed while snapshotting');
-  const value = { id: key, hash: sha(JSON.stringify(files)), monitoredHash: monitoredHash(files), policy: config, policyHash: sha(JSON.stringify(config)), files };
+  const hash = sha(JSON.stringify(files));
+  if (sha(JSON.stringify(manifest(root, config))) !== hash) throw Error('Workspace changed while snapshotting');
+  const value = { id: key, hash, monitoredHash: monitoredHash(files), policy: config, policyHash: sha(JSON.stringify(config)), files };
   atomic(path.join(dir, 'manifest.json'), value);
   return value;
 }
@@ -140,6 +144,12 @@ function loadSnapshot(base, key) {
   if (value.hash !== sha(JSON.stringify(value.files)) || value.monitoredHash !== monitoredHash(value.files) || value.policyHash !== sha(JSON.stringify(value.policy))) throw Error('Stored snapshot integrity mismatch');
   return value;
 }
+function reviewEvidence(cwd, policy, copied) {
+  const final = manifest(cwd,policy);
+  if (difference(copied,final).some(name=>!name.startsWith('.dispatch-evidence/')))
+    throw Error('Review candidate changed while preparing evidence');
+  return final;
+}
 function reviewCopy(base, candidate, dest, input) {
   const source = path.join(base, candidate, 'tree');
   assertNoReservedNames(loadSnapshot(base, candidate).files);
@@ -150,4 +160,4 @@ function reviewCopy(base, candidate, dest, input) {
   return manifest(dest, input);
 }
 // [AI-added] 2026-09-14 20:03
-module.exports = { policy, frozenPolicy, workspacePolicy, manifest, snapshot, difference, changes, reservedNames, assertNoReservedNames, allowed, ignored, monitored, monitoredHash, validatePaths, excludedTaskPaths, loadSnapshot, reviewCopy, EXCLUDED, DEFAULT_EXCLUDE, DOT_DIR_EXCEPTIONS, dotDirectory };
+module.exports = { policy, frozenPolicy, workspacePolicy, manifest, snapshot, difference, changes, reservedNames, assertNoReservedNames, allowed, ignored, monitored, monitoredHash, validatePaths, excludedTaskPaths, loadSnapshot, reviewCopy, reviewEvidence, EXCLUDED, DEFAULT_EXCLUDE, DOT_DIR_EXCEPTIONS, dotDirectory };

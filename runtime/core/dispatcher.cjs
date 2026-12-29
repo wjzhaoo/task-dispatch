@@ -26,12 +26,13 @@ function replacementInput(input) {
   return supersedes;
 }
 class Dispatcher {
-  constructor(store, config) {
+  constructor(store, config, coordination) {
     this.store = store; this.config = config;
     this.active = new Map(); this.stopping = false;
     this.storageReservations = new Map();
     // [AI-added] 2026-09-22 09:20: This gate works even when state.json cannot be written.
     this.pendingSettlements = new Map();
+    this.work = new (require('./work-gate.cjs').WorkGate)(this,coordination);
     this.artifacts = path.join(store.root, 'artifacts');
     fs.mkdirSync(this.artifacts, { recursive: true });
   }
@@ -57,6 +58,9 @@ class Dispatcher {
     });
   }
   addTask(projectId, input) {
+    return this.work.run(projectId,()=>this.#registerTask(projectId,input));
+  }
+  #registerTask(projectId, input) {
     name(input.id); validatePaths(input.allowedPaths);
     const supersedes = replacementInput(input);
     const maxAttempts = attempts.limit(input.maxAttempts ?? attempts.DEFAULT_LIMIT);
@@ -68,15 +72,15 @@ class Dispatcher {
     this.store.change(s => {
       const p = s.projects[projectId]; if (!p) throw Error('Unknown project');
       const goalId = require('./goals.cjs').taskGoal(p, input.goalId);
-      // [AI-added] 2026-09-24 14:02: Check named deliverables against workspace ignore rules.
-      const excluded = require('./snapshot.cjs').excludedTaskPaths(input.allowedPaths, p.snapshotPolicy, p.workspace);
-      if (excluded.length) throw Error('Task allowedPaths overlap snapshot-excluded temporary paths: ' + excluded.join(', ') + '. Move deliverables outside tmp/ or configure a dedicated reviewed directory.');
       if (p.archivedAt) throw Error('Restore archived project before adding tasks');
       require('./startup.cjs').assertStarted(p);
       if (p.completedAt) throw Error('Project completed; reopen before adding tasks');
       if(require('./stage-review.cjs').active(p))throw Error('Stage plan frozen; resolve the active stage before adding tasks');
       if (input.validationProfile !== undefined && !Object.hasOwn(p.reviewProfiles || {}, input.validationProfile)) throw Error('Unknown approved validation profile');
-      if (p.tasks[input.id] || deps.some(d => !p.tasks[d] || d === input.id)) throw Error('Duplicate task or missing dependency (add prerequisites first)');
+      this.work.assertPlanning(projectId);
+      const excluded = require('./snapshot.cjs').excludedTaskPaths(input.allowedPaths, p.snapshotPolicy, p.workspace);
+      if (excluded.length) throw Error('Task allowedPaths overlap snapshot-excluded temporary paths: ' + excluded.join(', ') + '. Move deliverables outside tmp/ or configure a dedicated reviewed directory.');
+      if (p.tasks[input.id] || deps.some(d => typeof d !== 'string' || !Object.hasOwn(p.tasks,d) || d === input.id)) throw Error('Duplicate task or missing dependency (add prerequisites first)');
       for (const targetId of supersedes) {
         const target = p.tasks[targetId];
         if (goalId && target?.goalId !== goalId) throw Error('修复任务不能替代其他目标的执行任务');
@@ -143,25 +147,37 @@ class Dispatcher {
     this.store.change(s=>{const p=s.projects[projectId];if(!p)throw Error('Unknown project');if(Object.values(p.tasks).some(t=>['running','reviewing'].includes(t.state)))throw Error('Configure at an idle/blocked review boundary');if(profileName){p.reviewProfiles||={};p.reviewProfiles[profileName]=value;}else p.reviewValidation=value;});
   }
   configureSnapshot(projectId, input) {
+    return this.work.run(projectId,()=>this.#configureSnapshot(projectId,input));
+  }
+  #configureSnapshot(projectId, input) {
     if(require('./stage-review.cjs').active(this.store.state.projects[projectId]||{}))throw Error('Snapshot policy is frozen by an active stage');
     const value = require('./snapshot.cjs').policy(input);
     if (this.active.has(projectId)) throw Error('Project still running');
     this.store.change(s => {
       const p = s.projects[projectId]; if (!p) throw Error('Unknown project');
       if (Object.values(p.tasks).some(t => ['running','reviewing','review_ready','uncertain'].includes(t.state))) throw Error('Snapshot policy requires an idle boundary without pending review');
-      // [AI-added] 2026-09-24 14:02: Apply local ignore rules during policy changes too.
+      this.work.assertPlanning(projectId);
       const conflicts = Object.values(p.tasks).filter(t => !taskState.terminal(t)).flatMap(t => require('./snapshot.cjs').excludedTaskPaths(t.allowedPaths, value, p.workspace).map(file => `${t.id}:${file}`));
       if (conflicts.length) throw Error('Snapshot exclusions overlap unfinished task allowedPaths: ' + conflicts.join(', '));
       p.snapshotPolicy = value;
     });
   }
-  checkStorage(extraBytes = 0) {
+  checkStorage(extraBytes = 0, artifactId, copies = 1) {
     const m = require('./maintenance.cjs'), cfg = m.policy(this.store.state.storagePolicy);
-    const bytes = ['artifacts','reviews','validations'].reduce((n,k) => n + (fs.existsSync(path.join(this.store.root,k)) ? m.size(path.join(this.store.root,k)) : 0),0);
+    const measurement = artifactId ? {target:path.join(this.artifacts,artifactId,'tree')} : null;
+    const bytes = ['artifacts','reviews','validations'].reduce((n,k) => {
+      const dir=path.join(this.store.root,k);
+      return n+(fs.existsSync(dir)?m.size(dir,k==='artifacts'?measurement:null):0);
+    },0);
+    if(measurement) {
+      if(!Number.isSafeInteger(measurement.bytes))throw Error('Missing candidate tree for storage reservation');
+      extraBytes+=measurement.bytes*copies;
+    }
     const reserved = [...this.storageReservations.values()].reduce((a,b)=>a+b,0);
     if (bytes + reserved + extraBytes > cfg.maxBytes) throw Error(`Storage budget exceeded: stored=${bytes}, reserved=${reserved}, required=${extraBytes}, limit=${cfg.maxBytes}. Preview cleanup or raise capacity.`);
     const disk = fs.statfsSync(this.store.root);
     if (extraBytes + reserved > disk.bavail * disk.bsize) throw Error('Insufficient free disk space for service copy');
+    return extraBytes;
   }
   createSnapshot(workspace, config) { return snapshot(workspace, this.artifacts, config, bytes => this.checkStorage(bytes)); }
   // [AI-added] 2026-09-17 11:46
@@ -175,8 +191,12 @@ class Dispatcher {
     this.store.change(s=>{const q=s.projects[p.id].tasks[t.id];q.controlDrift||=[];q.controlDrift.push({at:new Date().toISOString(),stage,signature,paths:changed});this.store.event(s,'review_control_drift_accepted',{projectId:p.id,taskId:t.id,summary:changed.join(', ')});});
   }
   reviseTask(projectId, taskId, input, reason) {
+    return this.work.run(projectId,()=>this.#reviseContract(projectId,taskId,input,reason));
+  }
+  #reviseContract(projectId, taskId, input, reason) {
     const stageProject=this.store.state.projects[projectId],stageTask=stageProject?.tasks[taskId];
     if(stageTask?.roundId){const round=stageProject.reviewStages[stageTask.roundId];if(!stageProject.paused||this.active.has(projectId)||!['collecting','blocked'].includes(round?.state)||round.attempt||Object.values(stageProject.tasks).some(t=>['running','reviewing','uncertain'].includes(t.state)))throw Error('Pause the stage at an idle boundary before revising an unstarted task');}
+    this.work.assertPlanning(projectId);
     nonempty(reason, 'Revision reason');
     if (this.active.has(projectId)) throw Error('Project still running');
     name(input?.id);
@@ -290,6 +310,7 @@ class Dispatcher {
     }
   }
   recover() {
+    this.work.recover();
     require('./stage-review.cjs').recover(this);
     for (const p of Object.values(this.store.state.projects)) for (const t of Object.values(p.tasks)) {
       // [AI-added] 2026-09-22 09:20: A committed blocked verdict can still lack its separate alert write.
@@ -307,6 +328,20 @@ class Dispatcher {
     for (const project of Object.values(this.store.state.projects)) require('./lifecycle.cjs').recoverStandby(this.store, project);
   }
   receiptPath(runId) { return path.join(this.store.root, 'receipts', runId + '.json'); }
+  // Older states retained only the latest decision. Recover evidence on
+  // demand from its own immutable receipt. Never rewrite state or replay it.
+  priorReview(projectId, taskId, attempt) {
+    if(!attempt.submissionHash || !attempt.artifactId || attempt.role!=='reviewer' || !attempt.settled)return null;
+    try {
+      const file=this.receiptPath(name(attempt.id));
+      if(!fs.lstatSync(file).isFile())return null;
+      const receipt=read(file);
+      if(receipt.attemptId!==attempt.id || receipt.role!=='reviewer' ||
+        !Array.isArray(receipt.reviewChanges) || receipt.reviewChanges.length ||
+        typeof receipt.text!=='string' || sha(receipt.text)!==attempt.submissionHash)return null;
+      return parseResult(receipt.text,{projectId,taskId,role:'reviewer',attemptId:attempt.id,artifactId:attempt.artifactId});
+    } catch { return null; }
+  }
   block(projectId, taskId, runId, state, error) {
     let applied = false;
     this.store.change(s => {
@@ -372,6 +407,10 @@ class Dispatcher {
         this.store.change(s => {
           const task = s.projects[projectId].tasks[taskId];
           task.review = result; task.findings = result.findings;
+          // Keep distinct triggers with the immutable attempt, even after a retry resets repair counts.
+          task.attempts.at(-1).decision = {
+            verdict:result.verdict, findings:result.findings.map(({key,message})=>({key,message}))
+          };
           task.preReview=result;
           require('./stage-review.cjs').held(s.projects[projectId],task,run,result);
           if (result.verdict === 'pass') task.state = 'review_ready';
@@ -401,10 +440,12 @@ class Dispatcher {
   }
   tick() {
     if (this.stopping) return;
+    this.work.refresh();
+    if (this.pendingSettlements.size && !this.work.enter(this.pendingSettlements.values().next().value.projectId)) return;
     // [AI-added] 2026-09-22 09:20: Recover before dispatch; exhausted entries require intervention.
     this.retrySettlements();
     if(this.pendingSettlements.size)return;
-    if (this.storageBlocked) return;
+    if (this.storageBlocked || this.work.hostWrites) return;
     for (const p of Object.values(this.store.state.projects)) require('./goals.cjs').reconcile(this, p.id);
     for (const p of Object.values(this.store.state.projects)) {
       if (p.archivedAt) continue;
@@ -415,27 +456,32 @@ class Dispatcher {
       if (require('./startup.cjs').waiting(p)) continue;
       // [AI-added] 2026-09-22 10:20: Only fixed peers advance while preliminary passes are held.
       const batchGate=require('./stage-review.cjs').gate(this,this.store.state.projects[p.id]);
+      if (Object.values(p.brainActivities||{}).some(a=>!a.settledAt&&!a.settled)) continue;
+      if (Object.values(p.tasks).some(t => ['running','reviewing','uncertain'].includes(t.state))) continue;
       if(batchGate?.prepare){
+        if(!this.work.enter(p.id))continue;
         const controller=new AbortController(),entry={controller,promise:null};this.active.set(p.id,entry);
-        entry.promise=require('./stage-review.cjs').prepare(this,p.id,batchGate.batch.id,controller.signal).catch(e=>{this.stopping=true;this.fatal=e;}).finally(()=>this.active.delete(p.id));continue;
+        entry.promise=require('./stage-review.cjs').prepare(this,p.id,batchGate.batch.id,controller.signal).catch(e=>{this.stopping=true;this.fatal=e;}).finally(()=>this.endPreparation(p.id));continue;
       }
       if(batchGate?.stop)continue;
-      if (Object.values(p.tasks).some(t => ['running', 'reviewing'].includes(t.state))) continue;
-      // An uncertain former writer may still be alive; lock the entire workspace.
-      if (Object.values(p.tasks).some(t => t.state === 'uncertain')) continue;
       const liveProject=this.store.state.projects[p.id];
       const task = Object.values(liveProject.tasks).find(t => (!liveProject.goals || t.goalId === liveProject.activeGoalId) && !t.stageHeld && (!batchGate||t.roundId===batchGate.batch.id) && !attempts.exhausted(t) && ['ready', 'review_ready'].includes(t.state) && (t.state==='review_ready'||matches(liveProject,t)) && t.dependsOn.every(d => require('./stage-review.cjs').dependencyReady(liveProject,t,d)));
       if (!task) continue;
       if (task.state==='ready' && !task.scopeRecovery && this.store.state.projects[p.id].planning) continue;
       if (attempts.projectExhausted(p)) { this.pause(p.id, true); continue; }
+      if(!this.work.enter(p.id))continue;
       const controller = new AbortController();
       const entry = { controller, promise: null };
       this.active.set(p.id, entry);
       entry.promise = this.execute(p.id, task.id, controller.signal).catch(e => {
         // Storage/IO failures stop dispatch rather than continuing with ambiguous state.
         this.stopping = true; this.fatal = e; console.error('Dispatcher stopped:', e.message);
-      }).finally(() => this.active.delete(p.id));
+      }).finally(() => this.endPreparation(p.id));
     }
+  }
+  endPreparation(projectId) {
+    this.active.delete(projectId);
+    this.work.refresh();
   }
   async execute(projectId, taskId, signal) {
     let p = this.store.state.projects[projectId], t = p.tasks[taskId];
@@ -477,7 +523,7 @@ class Dispatcher {
         // [AI-added] 2026-09-17 11:46
         this.assertReviewWorkspace(p,t,snapshotPolicy,'prepare');
         run.artifactId = t.artifactId;
-        this.checkStorage(require('./maintenance.cjs').size(path.join(this.artifacts,t.artifactId,'tree')) * 2);
+        this.checkStorage(0,t.artifactId,2);
         cwd = path.join(this.store.root, 'reviews', runId, 'tree');
         reviewManifest = reviewCopy(this.artifacts, t.artifactId, cwd, snapshotPolicy);
         if (snapshotApi.monitoredHash(reviewManifest) !== loadSnapshot(this.artifacts, t.artifactId).monitoredHash) throw Error('Stored candidate snapshot integrity mismatch');
@@ -497,7 +543,7 @@ class Dispatcher {
         if(workerRun.scopeRecovery)atomic(path.join(evidence,'scope-recovery.json'),workerRun.scopeRecovery);
         // Evidence duplicates source; limits protect project snapshots, not generated evidence size.
         run.reviewPolicy = { ...snapshotPolicy, maxTotalBytes: Number.MAX_SAFE_INTEGER, maxFileBytes: Number.MAX_SAFE_INTEGER };
-        reviewManifest = manifest(cwd, run.reviewPolicy);
+        if (!validationConfig) reviewManifest = snapshotApi.reviewEvidence(cwd, run.reviewPolicy,reviewManifest);
       }
     } catch (e) {
       this.store.change(s => { const task = s.projects[projectId].tasks[taskId]; task.state = 'blocked'; task.error = e.message; task.resumePhase = role==='reviewer'?'brain':role; });
@@ -505,7 +551,7 @@ class Dispatcher {
       require('./brain-attention.cjs').raise(this, projectId, taskId, e.message);
       return;
     }
-    const delivery = () => ({ cwd, prompt: prompt(p, t, { ...run, artifactId: t.artifactId }) + '\n\n桌面会话模式：上述最终 JSON 是提交报告格式。将报告保存到项目外，通过 desktop-client submit 提交；不要仅在聊天里回复就结束交接。按 submit 返回的 nextAction/nextInstruction 继续：已绑定唤醒则实际 park，返回 job 继续处理，parked:true 才结束回合；无唤醒则实际 wait --seconds 60，宿主工具超时至少 90 秒。completed:true 才停止协作。', ...(reviewManifest ? { reviewManifest } : {}) });
+    const delivery = () => ({ cwd, prompt: prompt(p, t, { ...run, artifactId: t.artifactId }, prior=>this.priorReview(p.id,t.id,prior)) + '\n\n桌面会话模式：上述最终 JSON 是提交报告格式。将报告保存到项目外，通过 desktop-client submit 提交；不要仅在聊天里回复就结束交接。按 submit 返回的 nextAction/nextInstruction 继续：已绑定唤醒则实际 park，返回 job 继续处理，parked:true 才结束回合；无唤醒则实际 wait --seconds 60，宿主工具超时至少 90 秒。completed:true 才停止协作。', ...(reviewManifest ? { reviewManifest } : {}) });
     if (!(role!=='worker'&&validationConfig)) run.delivery=delivery();
     this.store.change(s => {
       const task = s.projects[projectId].tasks[taskId]; task.state = role === 'worker' ? 'running' : 'reviewing'; task.attempts.push(run); s.projects[projectId].turns++;
@@ -519,8 +565,8 @@ class Dispatcher {
           run.validation = { mode:'static', reason:validationConfig.reason, checksRun:false, artifactId:t.artifactId, artifactHash:t.artifactHash };
           atomic(path.join(cwd,'.dispatch-evidence','validation.json'),run.validation);
         } else {
-          const required = require('./maintenance.cjs').size(path.join(this.artifacts,t.artifactId,'tree')) + require('./maintenance.cjs').size(path.join(p.workspace,'node_modules'));
-          this.checkStorage(required); this.storageReservations.set(run.id, required);
+          const required = this.checkStorage(require('./maintenance.cjs').size(path.join(p.workspace,'node_modules')),t.artifactId);
+          this.storageReservations.set(run.id, required);
           run.validation=await require('./validation.cjs').prepareIsolated({workspace:p.workspace,artifacts:this.artifacts,artifactId:t.artifactId,artifactHash:t.artifactHash,changedFiles:t.changedFiles,root:path.join(this.store.root,'validations',run.id),config:validationConfig,signal,onProcess:pid=>this.store.change(s=>{s.projects[projectId].tasks[taskId].attempts.at(-1).validationPid=pid;})});
           this.storageReservations.delete(run.id);
           fs.copyFileSync(run.validation.reportPath,path.join(cwd,'.dispatch-evidence','validation.json'));
@@ -531,7 +577,7 @@ class Dispatcher {
             this.store.change(s=>{s.projects[projectId].tasks[taskId].blockKind='evidence';});return;
           }
         }
-        reviewManifest=manifest(cwd, run.reviewPolicy);
+        reviewManifest=snapshotApi.reviewEvidence(cwd, run.reviewPolicy,reviewManifest);
         this.store.change(s=>{const a=s.projects[projectId].tasks[taskId].attempts.at(-1);a.validation=run.validation;a.delivery=delivery();});
       }catch(e){
         this.storageReservations.delete(run.id);
@@ -545,6 +591,7 @@ class Dispatcher {
     this.stopping = true;
     for (const entry of this.active.values()) entry.controller.abort();
     await Promise.all([...this.active.values()].map(e => e.promise));
+    this.work.refresh();
   }
 }
 module.exports = { Dispatcher };

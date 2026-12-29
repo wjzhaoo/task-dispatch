@@ -47,6 +47,7 @@ async function connect(wake, input) {
   try {
     plan = await continuation.prepare(wake, {...input,workspace}, {...input,provider}, owned ? previous : ownsPending ? {...pending,...pending.connection} : {});
   } catch (error) { throw Error(provider + ': ' + continuation.detail(error), {cause:error}); }
+  if (wake.stopped || desktop.d.stopping) throw Error('Service stopping');
   const current = () => Object.values(store.state.projects).find(p => p.workspace === workspace);
   if (signature(current()?.bindings?.[key]) !== expected || JSON.stringify(current()?.handovers?.[key]) !== expectedPending) throw Error('Connection changed during host verification; retry connect');
   let registration, result;
@@ -64,7 +65,7 @@ async function connect(wake, input) {
     }
   });
   if (registration.handoverPending) return {...result,registration};
-  const status = desktop.status(registration);
+  const status = desktop.status(registration,{compact:input.compact===true});
   desktop.d.tick();
   return {attached:true,...status,...result,registration};
 }

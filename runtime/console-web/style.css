@@ -609,7 +609,7 @@ tr.is-working > td:first-child { box-shadow: inset 4px 0 var(--tone-ink); }
 /* Events. */
 .filters { display: flex; gap: 8px; flex-wrap: wrap; padding: 15px 20px 5px; }
 .filters input { flex: 1; min-width: 150px; }
-.filters input, .filters select {
+.filters input, .filters select, .team-member select {
   padding: 7px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -676,6 +676,8 @@ tr.is-working > td:first-child { box-shadow: inset 4px 0 var(--tone-ink); }
 .task-objective { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; line-height: 1.7; }
 .team-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin: 16px 22px; }
 .team-member { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+.team-member select { max-width: 100%; min-height: 36px; font-size: 13px; }
+.team-member .goal-actions { margin-top: 0; }
 .team-member h3, .team-member p { margin: 0; overflow-wrap: anywhere; }
 .team-member p { color: var(--muted); font-size: 12px; }
 .team-member button { margin-top: auto; }

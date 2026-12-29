@@ -6,6 +6,19 @@ const {initialize,request}=require('../runtime/wizard.cjs');
 const {serve}=require('./service-fixture.cjs');
 const {call}=require('../runtime/desktop-client.cjs');
 // [AI-added] 2026-09-15 14:13
+test('repair dispatch includes the previous receipt and review trigger in both roles',async t=>{
+ const x=await require('./stage-fixture.cjs').setup(t);
+ x.task('A');x.register(x.definition(['A']));
+ const first=await x.claim('worker');assert.match(first.prompt,/失败后的恢复/);
+ fs.writeFileSync(path.join(x.workspace,'A.txt'),'first');await x.submit(first);
+ const review=await x.claim('reviewer');await x.submit(review,'needs_fix');
+ const repair=await x.claim('worker');assert.match(repair.prompt,/reviewHistory/);
+ assert.ok(repair.prompt.includes(review.attemptId));
+ fs.writeFileSync(path.join(x.workspace,'A.txt'),'fixed');await x.submit(repair);
+ const again=await x.claim('reviewer');assert.ok(again.prompt.includes(review.attemptId));
+ assert.match(again.prompt,/不能复用历史通过结论/);await x.submit(again);x.final(await x.claim('brain'));
+});
+
 async function setup(fn,options={}) {
   const base=fs.mkdtempSync(path.resolve('tmp/pre-review-')),root=path.join(base,'service'),workspace=path.join(base,'work');
   // [AI-added] 2026-09-15 14:16
@@ -38,6 +51,25 @@ test('online reviewer gates acceptance, returns defects, and rechecks repaired c
   await submit(brain,b);assert.equal(task().state,'accepted');
   assert.equal(require('../runtime/core/attempts.cjs').counts(task()).total,5);
 }));
+test('reviewer detach or forced recovery cannot settle an attempt during validation or pending settlement',async t=>{
+  const x=await require('./stage-fixture.cjs').setup(t);
+  x.task('A');x.register(x.definition(['A']));
+  const worker=await x.claim('worker');
+  fs.writeFileSync(path.join(x.workspace,'A.txt'),'first');await x.submit(worker);
+  const review=await x.claim('reviewer'),before=x.p().bindings.reviewer;
+  for(const held of [x.d.active,x.d.pendingSettlements]){
+    held.set('p',{projectId:'p'});
+    try{
+      assert.throws(()=>x.desktop.detach(x.identities.brain,undefined,'reviewer'),/unfinished/);
+      assert.throws(()=>x.desktop.attach({role:'reviewer',workspace:x.workspace,sessionId:'new-session',clientId:'new-reviewer',token:'a'.repeat(64),
+        recover:true,confirmedStopped:true,replaceClientId:before.clientId}),/unfinished/);
+      assert.equal(x.p().handovers?.reviewer,undefined);
+      assert.deepEqual(x.p().bindings.reviewer,before);
+      assert.equal(x.p().tasks.A.attempts.at(-1).settled,false);
+    }finally{held.delete('p');}
+  }
+  await x.submit(review);x.final(await x.claim('brain'));
+});
 test('claimed reviewer keeps ownership without heartbeat until explicit detach',()=>setup(async x=>{
   const {root,brain,worker,reviewer,submit,claim,first,task}=x;
   await call(root,reviewer,{action:'heartbeat'});await submit(worker,first);
@@ -104,3 +136,39 @@ test('transient reviewer wake read failure does not revoke an in-flight review',
   assert.equal(x.task().state,'reviewing');assert.equal(x.task().attempts.at(-1).id,review.attemptId);
   await x.submit(x.reviewer,review);
 },({workspace})=>{let reads=0;return {wakeAdapter:{read:async binding=>{if(reads++)throw Error('temporary adapter failure');return {thread:{id:binding.threadId,cwd:workspace,status:{type:'idle'}},turns:[]};},send:async()=>({delivered:true})}};}));
+
+test('legacy decisions use only verified receipts from that exact task and candidate',async t=>{
+  const x=await require('./stage-fixture.cjs').setup(t);
+  x.task('A');x.register(x.definition(['A']));
+  const worker=await x.claim('worker');
+  fs.writeFileSync(path.join(x.workspace,'A.txt'),'first');await x.submit(worker);
+  const review=await x.claim('reviewer');await x.submit(review,'needs_fix');
+  const repair=await x.claim('worker');
+  x.store.change(s=>{
+    const task=s.projects.p.tasks.A;
+    delete task.attempts.find(a=>a.id===review.attemptId).decision;
+    delete task.review;
+    delete task.findings;
+    delete task.preReview;
+  });
+  const prior=x.p().tasks.A.attempts.find(a=>a.id===review.attemptId);
+  const file=x.d.receiptPath(prior.id),before=fs.readFileSync(file);
+  assert.equal(x.d.priorReview('p','A',prior).findings[0].key,'bug');
+  assert.equal(x.d.priorReview('p','B',prior),null);
+  assert.equal(x.d.priorReview('p','A',{...prior,artifactId:'different'}),null);
+  assert.equal(x.d.priorReview('p','A',{...prior,submissionHash:'mismatch'}),null);
+  assert.deepEqual(fs.readFileSync(file),before);
+  fs.writeFileSync(path.join(x.workspace,'A.txt'),'fixed');await x.submit(repair);
+  const next=await x.claim('reviewer');
+  assert.ok(next.prompt.includes(prior.id));
+  assert.match(next.prompt,/修复实际缺陷/);
+  assert.equal(x.p().tasks.A.attempts.find(a=>a.id===prior.id).decision,undefined);
+  const receipt=JSON.parse(before);
+  fs.writeFileSync(file,JSON.stringify({...receipt,reviewChanges:[{path:'tamper'}]}));
+  assert.equal(x.d.priorReview('p','A',prior),null);
+  fs.writeFileSync(file,JSON.stringify({...receipt,text:receipt.text+' '}));
+  const history=require('../runtime/core/contracts.cjs').reviewHistory(x.p().tasks.A,1,r=>x.d.priorReview('p','A',r));
+  assert.equal(history[0].missing,true);
+  fs.writeFileSync(file,before);
+  await x.submit(next);x.final(await x.claim('brain'));
+});

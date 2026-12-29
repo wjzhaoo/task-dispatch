@@ -82,7 +82,7 @@ class Store {
     this.lock = path.join(this.root, 'service.lock');
     this.file = path.join(this.root, 'state.json');
     this.owner = id();
-    try { fs.writeFileSync(this.lock, JSON.stringify({ pid: process.pid, owner: this.owner }), { flag: 'wx', mode: 0o600 }); }
+    try { fs.writeFileSync(this.lock, JSON.stringify({ pid: process.pid, owner: this.owner, workProtocol:require('./work-gate.cjs').PROTOCOL }), { flag: 'wx', mode: 0o600 }); }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
       throw Error('Service lock exists. Use unlock only after its process has exited.');
@@ -106,7 +106,7 @@ class Store {
         this.state.revision = previous.revision + 1;
         atomic(this.file, this.state);
         this.batching = false;
-        try { this.onCommit?.(this.state); } catch (error) { this.observationError = error.message; }
+        try { this.onCommit?.(this.state,previous); } catch (error) { this.observationError = error.message; }
       } else this.state = previous;
       return result;
     } catch (error) { this.state = previous; throw error; }
@@ -118,9 +118,11 @@ class Store {
   }
   static unlock(root) {
     const file = path.join(root, 'service.lock');
-    const lock = read(file);
-    if (!Number.isInteger(lock.pid) || alive(lock.pid)) throw Error('Owner is alive or lock is ambiguous; do not unlock');
-    fs.unlinkSync(file);
+    require('./exclusive-record.cjs').withExclusiveUpdate(file+'.recovery',()=>{
+      const lock = read(file);
+      if (!Number.isInteger(lock.pid) || alive(lock.pid)) throw Error('Owner is alive or lock is ambiguous; do not unlock');
+      fs.unlinkSync(file);
+    });
   }
 }
 module.exports = { Store, validateState, atomic, atomicChanged, StorageWriteError, read, id, sha, readableName, workspaceKey, desktopProjectId, overlaps, plainDirectory, alive };

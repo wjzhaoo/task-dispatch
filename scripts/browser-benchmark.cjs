@@ -1,0 +1,310 @@
+'use strict';
+// Invoked by performance-benchmark.cjs in an isolated test home. Playwright
+// and an installed Chrome are optional development tools, never runtime deps.
+const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
+const assert=require('node:assert/strict');
+const {promisify}=require('node:util'), {execFile}=require('node:child_process');
+const {atomic}=require('../runtime/core/storage.cjs');
+const {initialize}=require('../runtime/wizard.cjs');
+const registry=require('../runtime/core/service-registry.cjs');
+const {create}=require('../runtime/core/project-setup.cjs');
+const {serve}=require('../runtime/server.cjs');
+
+module.exports=async function browserCheck(root,sampleTasks,traceClient) {
+  const {chromium}=require('playwright');
+  const home=require('node:os').homedir();
+  assert.equal(path.dirname(root),home);
+  assert.equal(path.dirname(home),path.resolve('tmp'));
+  const workspace=path.join(root,"首连's 示例"),data=path.join(root,'active-service');
+  fs.mkdirSync(workspace);
+  initialize(data);
+  const errors=[],streams=[],metrics={scenario:'browser',ensures:0,overview:[],projects:[],joinMs:[],cliMs:[],readyMs:[]};
+  let service,catalog,browser,context;
+  const start=async()=>{
+    const adapter={resolveTurn:async()=>'test-turn',read:async b=>({thread:{id:b.threadId,cwd:workspace,status:{type:'idle'}},turns:[]}),
+      verify:async b=>adapter.read(b),send:async()=>{throw Error('No real delivery');}};
+    service=await serve(data,{wakeAdapter:{forProvider:()=>adapter}});
+    service.server.on('request',req=>{
+      if(req.url.startsWith('/admin/api/stream'))streams.push({last:req.headers['last-event-id']||null,cursor:new URL(req.url,'http://localhost').searchParams.get('cursor')});
+    });
+  };
+  try {
+    await start();
+    const {projectId}=create(service.dispatcher,{workspace,title:'浏览器首连',objective:'验收',commandId:crypto.randomUUID()});
+    service.store.change(s=>{
+      const tasks=sampleTasks(50);
+      for(const task of Object.values(tasks))task.state='accepted';
+      s.projects[projectId].tasks=tasks;
+    });
+    for(let i=1;i<20;i++){
+      const dir=path.join(root,'fixture'+i),work=path.join(root,'workspace'+i);
+      initialize(dir);fs.mkdirSync(work);
+      const p={id:'p'+i,workspace:work,mode:'desktop',maxTurns:null,turns:0,projectBudgetEnabled:false,tasks:sampleTasks(50)};
+      atomic(path.join(dir,'state.json'),{version:2,revision:1,projects:{[p.id]:p},events:[]});
+      registry.register(dir,[work],{home});
+    }
+    registry.register(data,[workspace],{home});
+    catalog=await require('../runtime/catalog-console.cjs').serve({registryOptions:{home}});
+    const url=catalog.createTicket(),origin=new URL(url).origin;
+    const channel=process.env.TD_TEST_BROWSER || (process.platform==='win32' ? 'msedge' : 'chrome');
+    metrics.channel=channel;
+    console.log('Starting isolated '+channel);
+    browser=await chromium.launch({
+      channel,headless:true,timeout:20000,
+      args:['--disable-background-networking','--disable-component-update','--no-first-run','--disable-sync']
+    });
+    metrics.browserVersion=browser.version();
+    context=await browser.newContext({viewport:{width:1440,height:1024},acceptDownloads:false});
+    console.log('Opening local catalog');
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const page=context.pages()[0]||await context.newPage();
+    page.setDefaultTimeout(13000);
+    page.on('pageerror',e=>errors.push(e.message));
+    page.on('response',async response=>{
+      const api=new URL(response.url()).pathname.split('/').at(-1);
+      if(api==='ensure')metrics.ensures++;
+      if(['overview','projects'].includes(api)) {
+        try { metrics[api].push((await response.body()).length); } catch { errors.push('missing response body: '+api); }
+      }
+    });
+    // Exercise the Clipboard API without reading or overwriting the user's clipboard.
+    await page.addInitScript(()=>{
+      window.copies=[];
+      Object.defineProperty(navigator,'clipboard',{value:{async writeText(value){
+        if(window.denyCopy)throw Error('Permission denied');
+        window.copies.push(value);
+      }}});
+      window.framesSeen=[];window.snapshotCount=0;window.resets=0;
+      new MutationObserver(()=>{
+        if(!window.homeAt && document.querySelectorAll('#cards .project-card').length===20)window.homeAt=performance.now();
+        if(window.enterAt && !window.teamAt && document.querySelector('#project-team .team-member'))window.teamAt=performance.now();
+      }).observe(document,{childList:true,subtree:true});
+      document.addEventListener('click',e=>{
+        if(e.target.textContent==='进入控制台')window.enterAt=performance.now();
+      },true);
+      const Original=window.EventSource;
+      window.EventSource=class extends Original {
+        constructor(...args){
+          super(...args);
+          this.addEventListener('event',e=>window.framesSeen.push(JSON.parse(e.data).sequence));
+          this.addEventListener('snapshot',()=>window.snapshotCount++);
+          this.addEventListener('reset',()=>window.resets++);
+        }
+      };
+    });
+    const t=performance.now();
+    await page.goto(url,{waitUntil:'domcontentloaded',timeout:13000});
+    await page.waitForFunction(()=>document.querySelectorAll('#cards .project-card').length===20);
+    metrics.homeMs=Math.round(performance.now()-t);
+    const target=page.locator('#cards .project-card').filter({hasText:path.basename(workspace)});
+    const open=performance.now();
+    await target.getByText('进入控制台').click();
+    await page.waitForFunction(()=>!!window.teamAt);
+    metrics.openMs=Math.round(performance.now()-open);
+    metrics.dom=await page.evaluate(()=>({home:Math.round(window.homeAt),open:Math.round(window.teamAt-window.enterAt),
+      resources:performance.getEntriesByType('resource').filter(e=>e.startTime>=window.enterAt && e.startTime<=window.teamAt)
+        .map(e=>({api:new URL(e.name).pathname.split('/').at(-1),start:Math.round(e.startTime-window.enterAt),ms:Math.round(e.duration)}))
+        .filter(e=>['projects','ensure','overview'].includes(e.api))}));
+    await page.waitForFunction(()=>window.snapshotCount>0);
+    const quick=await page.locator('.team-member select').count()===3;
+    metrics.quick=quick;
+    assert.equal(quick,typeof service.admin.desktop.planMany==='function');
+    await page.evaluate(()=>{
+      window.changes={tasks:0,events:0};
+      for(const key of Object.keys(window.changes))new MutationObserver(records=>{window.changes[key]+=records.length;})
+        .observe(document.querySelector('#tab-'+key),{subtree:true,childList:true});
+    });
+    const emit=summary=>service.monitor.record('fixture_event',{projectId,summary});
+    emit('断流前基准');
+    await page.waitForFunction(()=>window.framesSeen.length>0);
+    const before=await page.evaluate(()=>window.snapshotCount);
+    await page.waitForFunction(n=>window.snapshotCount>n,before);
+    metrics.refreshMs=[];
+    for(const state of ['blocked','accepted']){
+      service.store.change(s=>{
+        const task=s.projects[projectId].tasks.item37;
+        task.state=state;task.title='项目验收 37 已刷新';
+      });
+      const committed=performance.now();
+      await page.waitForFunction(revision=>document.querySelector('#revision').textContent.startsWith('revision '+revision+' '),
+        service.store.state.revision);
+      metrics.refreshMs.push(Math.round(performance.now()-committed));
+    }
+    metrics.hidden=await page.evaluate(()=>window.changes);
+    const last=await page.evaluate(()=>window.framesSeen.at(-1));
+    for(const stream of service.admin.streams)stream.res.end();
+    await page.waitForFunction(()=>document.querySelector('#live').textContent.includes('中断'));
+    emit('断流补发甲'); emit('断流补发乙');
+    await page.waitForFunction(n=>window.framesSeen.at(-1)>=n,service.monitor.sequence);
+    metrics.replay=await page.evaluate(()=>window.framesSeen.length-new Set(window.framesSeen).size);
+    metrics.forwarded=streams.at(-1).last===String(last);
+    await page.locator('[data-tab="events"]').click();
+    for(const label of ['断流前基准','断流补发甲','断流补发乙']){
+      await page.getByText(label,{exact:true}).waitFor();
+      assert.equal(await page.getByText(label,{exact:true}).count(),1);
+    }
+    await page.locator('#pause-events').click();
+    emit('暂停时新增');
+    await page.waitForFunction(()=>document.querySelector('#pause-events').textContent.includes('1'));
+    const pausedAt=await page.evaluate(()=>window.snapshotCount);
+    await page.waitForFunction(n=>window.snapshotCount>n,pausedAt);
+    metrics.pausedVisible=await page.getByText('暂停时新增',{exact:true}).count();
+    if (quick) assert.equal(metrics.pausedVisible,0);
+    await page.locator('#pause-events').click();
+    await page.getByText('暂停时新增',{exact:true}).waitFor();
+    await page.locator('[data-tab="tasks"]').click();
+    await page.locator('#task-search').fill('item37');
+    await page.getByText('项目验收 37 已刷新',{exact:false}).first().waitFor();
+    const taskAt=await page.evaluate(()=>{window.changes.tasks=0;return window.snapshotCount;});
+    await page.waitForFunction(n=>window.snapshotCount>n,taskAt);
+    metrics.visibleTaskChanges=await page.evaluate(()=>window.changes.tasks);
+    assert.equal(await page.locator('#task-search').inputValue(),'item37');
+    if(quick)assert.equal(metrics.visibleTaskChanges,0);
+    await page.locator('[data-tab="overview"]').click();
+
+    async function copy(role,provider) {
+      const member=page.locator('.team-member').filter({hasText:role});
+      const index=await page.evaluate(()=>window.copies.length),start=performance.now();
+      if(quick)await member.locator('select').selectOption(provider);
+      await member.getByText('复制加入邀请').click();
+      if(!quick) {
+        await page.locator('#invitation-platform').selectOption(provider);
+        await page.locator('#copy-invitation').click();
+        await page.locator('#invitation-done').click();
+      }
+      await page.waitForFunction(i=>window.copies.length>i,index);
+      metrics.joinMs.push(Math.round(performance.now()-start));
+      return page.evaluate(()=>window.copies.at(-1));
+    }
+
+    // Optional diagnostic run: separate CLI time from the browser's own
+    // refresh delay and compare both builds at the same launch interval.
+    const trace=process.env.TD_TEST_TRACE==='1';
+    const interval=Number(process.env.TD_TEST_INTERVAL_MS||0);
+    assert.ok(Number.isFinite(interval) && interval>=0 && interval<=10000);
+    let previousLaunch;
+    if(trace)metrics.traces=[];
+    const startGoal=page.locator('#project-goals').getByRole('button',{name:'开始',exact:true});
+    assert.equal(await startGoal.isDisabled(),true);
+    const platform=label=>page.getByLabel(label+'接收平台',{exact:true});
+    if(quick) {
+      await platform('大脑').selectOption('antigravity');
+      assert.equal(await platform('小脑初审').inputValue(),'any');
+      assert.equal(await platform('执行员').inputValue(),'any');
+    }
+    for(const [role,label,provider] of [['reviewer','小脑初审','codex'],['worker','执行员','antigravity'],['brain','大脑','antigravity']]) {
+      const invite=await copy(label,provider);
+      await join(invite,role,provider,label,3);
+      assert.equal(await startGoal.isEnabled(),role==='brain');
+    }
+
+    async function join(invite,role,provider,label,total) {
+      const line=invite.split('\n').find(s=>s.startsWith('node '));
+      assert.ok(line.includes('connect --provider '+provider+' --role '+role));
+      // Parse only the known quoted paths and flags from this local fixture, never invoke a shell.
+      const args=line.slice(5).match(/'(?:[^']|'')*'|[^ ]+/g).map(a=>a.startsWith("'")?a.slice(1,-1).replaceAll("''","'"):a);
+      assert.equal(path.resolve(args[0]),path.resolve('runtime/desktop-client.cjs'));
+      assert.equal(args[args.indexOf('--workspace')+1],workspace);
+      assert.equal(args[args.indexOf('--data')+1],data);
+      const env={...process.env,[provider==='codex'?'CODEX_THREAD_ID':'ANTIGRAVITY_CONVERSATION_ID']:crypto.randomUUID()};
+      if (quick && total===3 && role!=='brain') await platform('大脑').focus();
+      const pause=previousLaunch+interval-performance.now();
+      if (pause>0) await require('node:timers/promises').setTimeout(pause);
+      const cliAt=previousLaunch=performance.now();
+      const result=trace ? await traceClient(args,workspace,env) :
+        await promisify(execFile)(process.execPath,args,{env,cwd:workspace,windowsHide:true});
+      const readyAt=performance.now();
+      metrics.cliMs.push(Math.round(readyAt-cliAt));
+      if(trace)metrics.traces.push(result.trace);
+      assert.equal((trace ? result.receipt : JSON.parse(result.stdout)).parked,true);
+      await page.waitForFunction(({count,label,total})=>{
+        const team=document.querySelector('#project-team');
+        const row=[...team.querySelectorAll('.team-member')].find(el=>el.querySelector('h3')?.textContent===label);
+        return row?.querySelector('small.subtle') && team.textContent.includes('已就绪 '+count+' / '+total);
+      },{count:Object.keys(service.store.state.projects[projectId].bindings).length,label,total});
+      metrics.readyMs.push(Math.round(performance.now()-readyAt));
+      if(quick && total===3 && role!=='brain'){
+        assert.equal(await platform('大脑').inputValue(),'antigravity');
+        assert.equal(await platform('大脑').evaluate(node=>node===document.activeElement),true);
+      }
+    }
+    assert.equal(service.store.state.projects[projectId].activeGoalId,null);
+    async function addExtra() {
+      await page.getByRole('button',{name:'调整成员',exact:true}).click();
+      await page.locator('#team-add').click();
+      const extra=page.locator('#team-workers .setup-worker').last();
+      await extra.locator('input[name=workerId]').fill('extra');
+      await extra.locator('input[name=capability]').fill('general');
+      await extra.locator('input[name=responsibilities]').fill('补充检查');
+      await page.locator('#team-form button[type=submit]').click();
+      await page.getByText('补充检查',{exact:true}).waitFor();
+    }
+    await addExtra();
+    if(quick) {
+      const extra=page.locator('.team-member').filter({hasText:'补充检查'});
+      await extra.getByText('预览',{exact:true}).click();
+      await page.locator('#invitation-dialog[open]').waitFor();
+      assert.match(await page.locator('#invitation-text').inputValue(),/--worker-id extra/);
+      await page.locator('#invitation-done').click();
+      await page.evaluate(()=>{window.denyCopy=true;});
+      await extra.getByText('复制加入邀请').click();
+      await page.locator('#invitation-dialog[open]').waitFor();
+      assert.match(await page.locator('#copy-invitation').textContent(),/Ctrl\+C/);
+      await page.locator('#invitation-done').click();
+      await page.evaluate(()=>{window.denyCopy=false;});
+    }
+    if(quick) {
+      const first=await copy('补充检查','codex');
+      assert.match(first,/--worker-id extra/);
+      const getId=()=>require('../runtime/core/project-setup.cjs').joinId(service.store.state.projects[projectId],'worker:extra');
+      const oldId=getId();assert.ok(oldId && first.includes(oldId));
+      await page.getByRole('button',{name:'调整成员',exact:true}).click();
+      await page.locator('#team-workers .setup-worker').last().getByText('移除').click();
+      await page.locator('#team-form button[type=submit]').click();
+      await page.getByText('补充检查',{exact:true}).waitFor({state:'detached'});
+      assert.ok(!getId());
+      await addExtra();
+      assert.notEqual(getId(),oldId);
+      const second=await copy('补充检查','codex');
+      assert.ok(second.includes(getId()) && !second.includes(oldId));
+      assert.throws(()=>service.admin.desktop.attach({role:'worker',workerId:'extra',workspace,joinInvitationId:oldId,
+        capabilities:['general'],clientId:'expired-fixture',token:'f'.repeat(64)}),/邀请无效/);
+      assert.equal(Object.keys(service.store.state.projects[projectId].bindings).length,3);
+      assert.equal(await startGoal.isDisabled(),true);
+      await join(second,'worker','codex','执行员 · extra',4);
+      assert.equal(service.store.state.projects[projectId].bindings['worker:extra'].provider,'codex');
+      assert.equal(await startGoal.isEnabled(),true);
+      assert.equal(service.store.state.projects[projectId].activeGoalId,null);
+      assert.equal(metrics.ensures,1);
+      assert.equal(metrics.projects.length,1);
+    }
+    const resets=await page.evaluate(()=>window.resets);
+    for(const stream of service.admin.streams)stream.res.end();
+    await page.waitForFunction(()=>document.querySelector('#live').textContent.includes('中断'));
+    for(let i=0;i<1005;i++)emit('过期游标 '+i);
+    await page.waitForFunction(n=>window.resets>n,resets);
+    await page.locator('[data-tab="events"]').click();
+    await page.getByText('过期游标 1004',{exact:true}).waitFor();
+    const prior=await page.evaluate(()=>window.resets);
+    await service.close();
+    await start();
+    await page.waitForFunction(n=>window.resets>n,prior);
+    emit('重启后补发');
+    await page.getByText('重启后补发',{exact:true}).waitFor();
+    metrics.resets=await page.evaluate(()=>window.resets);
+    assert.deepEqual(errors,[]);
+    if(quick) {
+      assert.equal(metrics.replay,0);
+      assert.equal(metrics.forwarded,true);
+      assert.deepEqual(metrics.hidden,{tasks:0,events:0});
+    }
+    console.log(JSON.stringify(metrics));
+  } catch(error) {
+    console.error({metrics,errors});
+    throw error;
+  } finally {
+    await context?.close();await browser?.close();
+    await catalog?.close();
+    await service?.close();
+  }
+};

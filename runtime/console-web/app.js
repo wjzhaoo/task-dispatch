@@ -3,7 +3,7 @@ import { openCreateTask, openTeamSettings, renderTeam, commandTarget, rebindStat
 import { commandLabels, lifecycleActions, needsDialog, retryChoice, submitLabel, buildCommand } from './command-policy.mjs';
 // [AI-added] 2026-09-19 00:25: Unified single-port console SPA. Home view renders the system project catalog; project view talks to the owning service through the catalog gateway (/catalog/api/p/<key>/*). Text-only rendering; authenticated same-origin monitoring and controls.
 const $ = id => document.getElementById(id);
-let csrf = null, ctx = null, homeTimer = null, homeProjects = [];
+let csrf = null, ctx = null, homeTimer = null, homeProjects = [], openedEntry = null;
 const labels = { brain:'大脑',worker:'执行员',reviewer:'初审端',ready:'待执行',running:'执行中',review_ready:'待审核',reviewing:'审核中',accepted:'已通过',resolved:'已由后续任务解决',blocked:'阻塞',uncertain:'需核实',settled:'已结算',claimed:'已领取',prepared:'已派发',pending:'等待重试',sent:'已送达',sending:'发送中',armed:'已获待命授权',not_parked:'未 park',unconfigured:'未配置',unknown:'未知',recent:'最近有通信',unreachable:'不可达',idle:'空闲',active:'活动',busy:'忙碌',listening:'监听有效',ended:'会话结束',paused:'已暂停',completed:'已完成',waiting:'等待启动',started:'已启动',wait:'阻塞等待',claim_stalled:'领取停滞',wake_reminder_requested:'再次提醒',service_started:'服务启动',service_stopping:'服务停止',desktop_request:'端请求',connection_state:'连接变化',task_state:'任务变化',attempt_state:'执行阶段',wake_state:'唤醒变化',host_observation:'宿主观测',operator_started:'管理操作开始',operator_completed:'管理操作结果',project_state:'项目变化',desktop_attached:'端已绑定',desktop_detached:'端已解绑',attempt_prepared:'任务已派发',worker_submitted:'执行员已提交',review_decision:'审核结果',task_resolved:'任务已由替代任务解决',task_revised:'任务契约已修订',planning_state:'收尾状态',project_registered:'项目登记',task_created:'任务登记',work_started:'开始协作',rebind_invitation_created:'改绑邀请已创建',rebind_invitation_claimed:'改绑邀请已领取',rebind_invitation_completed:'改绑邀请已完成',rebind_invitation_cancelled:'改绑邀请已取消',rebind_invitation_expired:'改绑邀请已过期',archive_project:'归档项目',restore_project:'恢复归档项目',delete_project:'永久删除项目',reset_task:'完全重置任务' };
 const label = x => labels[x] || x || '—';
 Object.assign(labels, { goal_created:'目标已创建', goal_queued:'目标已排队', goal_started:'目标已开始', goal_completed:'目标已完成', goal_cancelled:'目标已取消', goal_state:'目标状态', queued:'排队中', cancelled:'已取消', draft:'待开始' });
@@ -88,6 +88,7 @@ function teardownProject() {
   if (!ctx) return;
   if (ctx.stream) ctx.stream.close();
   if (ctx.tick) clearInterval(ctx.tick);
+  if (ctx.eventFrame) cancelAnimationFrame(ctx.eventFrame);
   const dialog = $('command-dialog');
   if (dialog.open) dialog.close();
   ctx = null;
@@ -126,9 +127,11 @@ function showHome() {
 }
 let homeSignature = null;
 async function loadHome() {
-  if (homeBusy) return;
+  const home = $('cards');
+  if (!home || homeBusy) return;
   try {
     const result = await capi('projects');
+    if (home !== $('cards') || homeBusy) return;
     const projects = result.projects;
     homeProjects = projects;
     $('h-count').textContent = String(projects.length);
@@ -148,7 +151,7 @@ async function loadHome() {
       $('empty-home').hidden = projects.length > 0;
     }
     banner('');
-  } catch (e) { banner(e.message); }
+  } catch (e) { if (home === $('cards')) banner(e.message); }
 }
 // [AI-added] 2026-09-19: catalog-index cleanup for projects whose workspace disappeared.
 // Entries whose service data still exists are reported by the server as kept, not removed.
@@ -211,9 +214,12 @@ function card(project) {
   const enter = node('button', '进入控制台', 'primary');
   enter.disabled = bad;
   enter.onclick = async () => {
+    const home = $('cards');
     enter.disabled = true; enter.textContent = '正在打开…';
     try {
       await capi(`p/${project.key}/ensure`, { method: 'POST', body: '{}' });
+      if (home !== $('cards') || ctx) return;
+      openedEntry = project;
       location.hash = `#/p/${project.key}`;
     } catch (e) { banner(e.message); enter.disabled = false; enter.textContent = '进入控制台'; }
   };
@@ -271,21 +277,27 @@ function showProject(key) {
   $('clear-filter').onclick = () => { ctx.selected = null; renderProject(); loadEvents(); };
   $('older').onclick = () => loadEvents(true);
   live(false);
-  enterProject();
+  const opened = openedEntry?.key === key ? openedEntry : null;
+  openedEntry = null;
+  enterProject(ctx, opened);
 }
-async function enterProject() {
+async function enterProject(owner, opened) {
   try {
-    const list = await capi('projects');
-    ctx.entry = list.projects.find(p => p.key === ctx.key);
+    // A click on the home card already ensured the service. Direct links
+    // and back/forward navigation still verify the catalog and session.
+    const entry = opened || (await capi('projects')).projects.find(p => p.key === owner.key);
+    if (ctx !== owner) return;
+    ctx.entry = entry;
     if (!ctx.entry) throw Error('项目不在系统目录清单中，请返回主页刷新');
     $('p-name').textContent = baseName(ctx.entry.workspace) || ctx.entry.projectId || '未命名项目';
     $('p-workspace').textContent = ctx.entry.workspace;
-    await papi('ensure', { method: 'POST', body: '{}' });
+    if (!opened) await papi('ensure', { method: 'POST', body: '{}' });
+    if (ctx !== owner) return;
     await refresh();
-    await loadEvents();
+    if (ctx !== owner) return;
     subscribe();
     ctx.tick = setInterval(renderStatus, 1000);
-  } catch (e) { live(false); banner(e.message); }
+  } catch (e) { if (ctx === owner) { live(false); banner(e.message); } }
 }
 function samePath(a, b) {
   const clean = v => String(v || '').replace(/[\\/]+$/, '');
@@ -300,9 +312,14 @@ function switchTab(tab) {
   for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b.dataset.tab === tab);
   for (const id of ['overview', 'tasks', 'events']) $('tab-' + id).hidden = id !== tab;
   renderProject();
+  if (tab === 'events' && ctx.historyLoaded) renderEvents();
 }
 async function refresh() {
-  ctx.snapshot = await papi('overview');
+  const owner = ctx;
+  if (!owner?.entry) return;
+  const snapshot = await papi('overview?workspaceKey=' + encodeURIComponent(owner.key));
+  if (owner !== ctx || (owner.snapshot?.instanceId === snapshot.instanceId && owner.snapshot.cursor > snapshot.cursor)) return;
+  ctx.snapshot = snapshot;
   ctx.connected = true;
   live(true);
   renderProject();
@@ -411,12 +428,28 @@ function renderProject() {
   const strip = $('current-work'); strip.hidden = !p;
   strip.replaceChildren(node('h2', p?.readOnly || !ctx.connected ? '最近工作记录' : '当前工作'),
     ...(work.length ? work.map(w => workButton(w, true)) : [node('span', '暂无在途工作', 'subtle')]));
-  renderTeam(p, {
+  if (ctx.tab === 'overview') renderTeam(p, {
     work,
     onMemberAction: (action, binding, invitationId) => openCommand(action, null, { binding, invitationId }),
-    onInvite: async (project, member) => {
-      try { showInvitation(await papi('join-invite?' + new URLSearchParams({ projectId: project.id, binding: member.binding }))); }
-      catch (error) { banner(error.message); }
+    onInvite: async (project, member, provider, direct) => {
+      const origin = ctx;
+      try {
+        const result = await papi('join-invite?' + new URLSearchParams({ projectId:project.id, binding:member.binding }));
+        if (origin !== ctx) return false;
+        const target = currentProject()?.team?.members.find(item => item.binding === member.binding);
+        if (!target || target.connected || target.capability !== member.capability) throw Error('成员配置已变化，请刷新后重试');
+        const variant = result.platforms.find(item=>item.provider===provider);
+        if (!variant || result.role !== member.role || result.workerId !== member.workerId) throw Error('成员配置已变化，请刷新后重试');
+        if (direct && await copyText(variant.text)) return true;
+        if (origin !== ctx) return false;
+        showInvitation({...result,provider});
+        if (direct) {
+          const box = $('invitation-text');
+          box.focus(); box.select();
+          $('copy-invitation').textContent = '已选中，请按 Ctrl+C';
+        }
+      } catch (error) { banner(error.message); }
+      return false;
     },
     onGoalAction: async (project, goal, action) => openCommand(action, null, { goalId: goal.id }),
     onConfigure: project => {
@@ -441,10 +474,15 @@ function renderProject() {
     if (p.readOnly) pills.append(badge('只读汇总', 'muted'));
   }
   // [AI-added] 2026-09-24 10:58: Render the compact, stateful evidence summary.
-  renderEvidenceSummaryV2(p?[p]:[]);
   const connections = p?.connections || [], tasks = p?.tasks || [], alerts = p?.alerts || [];
   $('tab-count-overview').textContent = String(alerts.length || '');
   $('tab-count-tasks').textContent = String(tasks.length);
+  if (ctx.tab === 'tasks') return renderTasks(board);
+  if (ctx.tab === 'events') {
+    if (!ctx.historyLoaded && !ctx.historyRequest) loadEvents();
+    return;
+  }
+  renderEvidenceSummaryV2(p?[p]:[]);
   // Overview tab: clickable stats, topology, connections, alerts.
   const byState = {};
   for (const t of tasks) byState[t.state] = (byState[t.state] || 0) + 1;
@@ -496,8 +534,6 @@ function renderProject() {
     return e;
   }));
   if (!alerts.length) $('alerts').append(node('div', '当前没有待处理异常', 'empty'));
-  renderTasks(board);
-  renderEvents();
 }
 function detailRows(entries) {
   const dl = node('dl');
@@ -541,10 +577,14 @@ function boardOptions() {
   return { view:ctx.boardView || 'graph', query:$('task-search').value, goal:$('task-goal').value, stage:$('task-stage').value, filter:$('task-filter').value, selected:ctx.selected?.kind === 'task' ? ctx.selected.id : null };
 }
 function renderTasks(board) {
-  if (!$('tasks')) return;
-  const project = currentProject() || {};
+  if (ctx?.tab !== 'tasks' || !$('tasks')) return;
+  const project = currentProject() || {}, options = boardOptions();
   board ||= buildBoard(project);
-  renderBoard($('tab-tasks'), project, boardOptions(), {
+  const signature = JSON.stringify([ctx.snapshot?.instanceId, project.id, project.tasks, project.goals, project.reviewStages,
+    project.readOnly, project.archivedAt, board.work.map(w => [w.connection.id, w.phase, w.subject, w.taskIds]), options]);
+  if (ctx.taskSignature === signature) return;
+  ctx.taskSignature = signature;
+  renderBoard($('tab-tasks'), project, options, {
     select:selectTask, taskActions,
     stage:id => { $('task-stage').value = id; $('task-filter').value = 'all'; $('task-search').value = ''; renderTasks(); }
   }, board);
@@ -608,14 +648,14 @@ function params() {
   for (const [id, key] of [['search', 'q'], ['provider', 'provider'], ['level', 'level']]) if ($(id)?.value) q.set(key, $(id).value);
   return q;
 }
-function matchesEvent(e) {
-  const q = params();
+function matchesEvent(e, q) {
   return ['projectId', 'taskId', 'binding', 'provider', 'level'].every(k => !q.get(k) || e[k] === q.get(k)) && (!q.get('q') || JSON.stringify(e).toLowerCase().includes(q.get('q').toLowerCase()));
 }
 function renderEvents() {
   const list = $('events');
-  if (!list || !ctx) return;
-  list.replaceChildren(...ctx.events.filter(matchesEvent).slice(0, 600).map(e => {
+  if (!list || ctx?.tab !== 'events' || ctx.paused) return;
+  const q = params();
+  list.replaceChildren(...ctx.events.filter(e => matchesEvent(e, q)).slice(0, 600).map(e => {
     const row = node('div', undefined, 'event ' + e.level);
     const content = node('div');
     const title = node('strong', label(e.type) + (e.action ? ' / ' + e.action : ''));
@@ -627,34 +667,93 @@ function renderEvents() {
     row.append(node('time', time(e.at)), node('span', undefined, 'dot'), content);
     return row;
   }));
-  if (!ctx.events.length) list.append(node('div', '当前筛选没有事件', 'empty'));
+  if (!list.childElementCount) list.append(node('div', '当前筛选没有事件', 'empty'));
   $('event-scope').textContent = ctx.selected ? `筛选：${ctx.selected.kind === 'task' ? '任务' : '连接'} ${ctx.selected.kind === 'task' ? ctx.selected.id : ctx.selected.binding}` : '当前项目事件';
   $('older').disabled = !ctx.nextBefore;
 }
+function eventKey(e) { return e.instanceId + '/' + e.sequence; }
 async function loadEvents(older = false) {
-  if (!ctx) return;
+  const owner = ctx;
+  if (!owner) return;
+  const request = Symbol();
+  owner.historyRequest = null;
+  if (!older) {
+    owner.historyLoaded = false;
+    owner.events = [];
+    owner.nextBefore = null;
+  }
+  if (owner.tab !== 'events' || !owner.snapshot) return;
+  owner.historyRequest = request;
   try {
     const q = params();
-    if (older && ctx.nextBefore) q.set('before', ctx.nextBefore);
+    if (older && owner.nextBefore) q.set('before', owner.nextBefore);
     const result = await papi('events?' + q);
-    ctx.events = older ? [...ctx.events, ...result.events] : result.events;
-    ctx.nextBefore = result.nextBefore;
+    if (ctx !== owner || owner.historyRequest !== request) return;
+    // Retain events arriving while a page is in flight, including across a reset.
+    const seen = new Set(owner.events.map(eventKey));
+    for (const event of result.events) if (!seen.has(eventKey(event))) {
+      owner.events.push(event);
+      seen.add(eventKey(event));
+    }
+    owner.nextBefore = result.nextBefore;
+    owner.historyLoaded = true;
     renderEvents();
-  } catch (e) { banner(e.message); }
+  } catch (e) {
+    if (ctx === owner && owner.historyRequest === request) {
+      owner.historyLoaded = true;
+      banner(e.message);
+    }
+  } finally {
+    if (owner.historyRequest === request) owner.historyRequest = null;
+  }
 }
 function subscribe() {
-  if (ctx.stream) ctx.stream.close();
-  const stream = new EventSource(`/catalog/api/p/${ctx.key}/stream?cursor=${ctx.snapshot.cursor}&instanceId=${encodeURIComponent(ctx.snapshot.instanceId)}`);
-  ctx.stream = stream;
-  stream.onopen = () => { ctx.connected = true; live(true); renderHealth(); };
-  stream.onerror = () => { ctx.connected = false; live(false); const heading = $('current-work')?.querySelector('h2'); if (heading) heading.textContent = '最近工作记录'; banner('与服务的实时连接已断开，当前显示最后快照。服务停止后请返回项目目录重新进入。'); };
-  stream.addEventListener('snapshot', e => { ctx.snapshot = JSON.parse(e.data); ctx.connected = true; live(true); renderProject(); });
-  stream.addEventListener('reset', () => { loadEvents(); });
+  const owner = ctx;
+  owner.stream?.close();
+  const query = new URLSearchParams({ cursor:owner.snapshot.cursor, instanceId:owner.snapshot.instanceId, workspaceKey:owner.key });
+  const stream = new EventSource(`/catalog/api/p/${owner.key}/stream?${query}`);
+  owner.stream = stream;
+  const active = () => owner === ctx && owner.stream === stream;
+  let reset = false;
+  stream.onopen = () => { if (active()) { owner.connected = true; live(true); renderHealth(); } };
+  stream.onerror = () => {
+    if (!active()) return;
+    owner.connected = false; live(false);
+    const heading = $('current-work')?.querySelector('h2');
+    if (heading) heading.textContent = '最近工作记录';
+    banner('与服务的实时连接已断开，当前显示最后快照。服务停止后请返回项目目录重新进入。');
+  };
+  stream.addEventListener('reset', () => { if (active()) reset = true; });
+  stream.addEventListener('snapshot', e => {
+    if (!active()) return;
+    const snapshot = JSON.parse(e.data);
+    if (owner.snapshot.instanceId !== snapshot.instanceId) reset = true;
+    owner.snapshot = snapshot;
+    owner.connected = true;
+    live(true);
+    if (reset) {
+      // Reconnect with the new cursor AND instance. Reusing the old EventSource
+      // URL after a restart would invalidate every subsequent resumption.
+      loadEvents();
+      subscribe();
+    }
+    renderProject();
+  });
   stream.addEventListener('event', e => {
+    if (!active() || reset) return;
     const v = JSON.parse(e.data);
-    if (!ctx.events.some(x => x.sequence === v.sequence)) { ctx.events.unshift(v); ctx.events = ctx.events.slice(0, 600); }
-    if (ctx.paused) { ctx.pending++; $('pause-events').textContent = `恢复实时（${ctx.pending}）`; }
-    else renderEvents();
+    if (!matchesEvent(v, params()) || owner.events.some(x => eventKey(x) === eventKey(v))) return;
+    owner.events.unshift(v);
+    if (owner.events.length > 600) owner.events.length = 600;
+    if (owner.paused) {
+      owner.pending++;
+      $('pause-events').textContent = `恢复实时（${owner.pending}）`;
+    } else if (owner.tab === 'events' && !owner.eventFrame) {
+      owner.eventFrame = requestAnimationFrame(() => {
+        owner.eventFrame = null;
+        if (owner === ctx) renderEvents();
+      });
+    }
   });
 }
 // ---------- Command dialog ----------
@@ -803,6 +902,16 @@ async function executeCommand(command) {
 // [AI-added] 2026-09-19: A generated rebind invitation deserves a copyable popup, not raw JSON.
 // [AI-added] 2026-09-21: One invitation carries an adapted prompt per host platform; switching
 // platform re-renders the command instead of regenerating the invitation.
+async function copyText(text) {
+  let timer;
+  try {
+    await Promise.race([navigator.clipboard.writeText(text), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('clipboard timeout')), 1000);
+    })]);
+    return true;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
 let invitationResult = null;
 function renderInvitationVariant() {
   const variant = invitationResult?.platforms.find(item => item.provider === $('invitation-platform').value) || invitationResult?.platforms.at(-1);
@@ -814,7 +923,7 @@ function showInvitation(result) {
   invitationResult = result;
   $('invitation-dialog').querySelector('h2').textContent = result.kind === 'join' ? '成员加入邀请' : '改绑提示词已生成';
   const target = result.role === 'worker' ? '执行员 ' + result.workerId : result.role === 'reviewer' ? '初审端' : '大脑';
-  $('invitation-meta').textContent = result.kind === 'join' ? `首次接入 · ${target} · 选择接收会话平台后复制；各成员可同时加入` : `邀请 ${result.invitationId} · 30 分钟内有效 · 目标：${target} · ${result.recover ? '确认恢复（将转移在途所有权）' : '安全交接（旧端有在途任务时等待结算）'}`;
+  $('invitation-meta').textContent = result.kind === 'join' ? `首次接入 · ${target} · 选择接收会话平台后复制` : `邀请 ${result.invitationId} · 30 分钟内有效 · 目标：${target} · ${result.recover ? '确认恢复（将转移在途所有权）' : '安全交接（旧端有在途任务时等待结算）'}`;
   fillOptions('invitation-platform', result.platforms.map(item => [item.provider, item.label + (item.sessionIdRequired ? ' · 需要 --session-id' : '')]));
   $('invitation-platform').value = result.provider;
   renderInvitationVariant();
@@ -831,12 +940,8 @@ function wireCommandDialog() {
   $('invitation-done').onclick = () => $('invitation-dialog').close();
   $('copy-invitation').onclick = async () => {
     const box = $('invitation-text');
-    let copied = false, timer;
-    try {
-      await Promise.race([navigator.clipboard.writeText(box.value), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('clipboard timeout')), 1000); })]);
-      copied = true;
-    } catch { box.focus(); box.select(); copied = document.execCommand('copy'); }
-    finally { clearTimeout(timer); }
+    let copied = await copyText(box.value);
+    if (!copied) { box.focus(); box.select(); copied = document.execCommand('copy'); }
     $('copy-invitation').textContent = copied ? '已复制' : '已选中，请按 Ctrl+C';
     if (copied) setTimeout(() => { $('copy-invitation').textContent = '复制提示词'; }, 1500);
   };
@@ -951,7 +1056,7 @@ function renderEvidenceSummaryV2(projects) {
     const usage = project.usage, metric = usage?.workflow?.[0], coverage = usage?.totals?.[0]?.coverage;
     body.append(node('h3', project.id));
     if (!metric) { body.append(node('p', '尚无统计数据')); continue; }
-    body.append(detailRows([['准备 / 领取 / 结算', metric.prepared + ' / ' + metric.claimed + ' / ' + metric.settled], ['累计业务返修 / 越界退回', metric.businessRepairs + ' / ' + metric.scopeReturns], ['初审放行后终审退回', metric.postPreReviewReturns + ' / ' + metric.matchedCandidates + ' 个有效候选（' + metric.matchedTasks + ' 项任务）'], ['基础设施异常 / 恢复 / 未分类重试', metric.infrastructureFailures + ' / ' + metric.infrastructureRecoveries + ' / ' + metric.unclassifiedRetries], ['历史覆盖', metric.historyComplete ? '已有记录可配对；不包含未记录的沟通' : '历史不完整，计数仅代表可查记录'], ['去重观测输入 / 输出', (usage.observedUniqueTokens?.inputTokens ?? '未知') + ' / ' + (usage.observedUniqueTokens?.outputTokens ?? '未知')], ['计量覆盖', coverage ? coverage.records + ' 条记录，' + coverage.unknown + ' 条未知；冲突增量 ' + coverage.conflictingEvents + '，窗口外增量 ' + coverage.unallocatedEvents : '未知']]));
+    body.append(detailRows([['准备 / 领取 / 结算', metric.prepared + ' / ' + metric.claimed + ' / ' + metric.settled], ['首轮初审通过 / 已有初审', metric.firstReviews ? metric.firstReviewPasses + ' / ' + metric.firstReviews + ' 项' : '暂无可核对的初审记录'], ['累计业务返修 / 越界退回', metric.businessRepairs + ' / ' + metric.scopeReturns], ['初审放行后终审退回', metric.postPreReviewReturns + ' / ' + metric.matchedCandidates + ' 个有效候选（' + metric.matchedTasks + ' 项任务）'], ['基础设施异常 / 恢复 / 未分类重试', metric.infrastructureFailures + ' / ' + metric.infrastructureRecoveries + ' / ' + metric.unclassifiedRetries], ['历史覆盖', metric.historyComplete ? '已有记录可配对；不包含未记录的沟通' : '历史不完整，计数仅代表可查记录'], ['去重观测输入 / 输出', (usage.observedUniqueTokens?.inputTokens ?? '未知') + ' / ' + (usage.observedUniqueTokens?.outputTokens ?? '未知')], ['计量覆盖', coverage ? coverage.records + ' 条记录，' + coverage.unknown + ' 条未知；冲突增量 ' + coverage.conflictingEvents + '，窗口外增量 ' + coverage.unallocatedEvents : '未知']]));
     for (const activity of usage.activityGroups || []) body.append(node('p', ({ planning:'规划', troubleshooting:'排障', other:'其他' }[activity.kind] || activity.kind) + ' · ' + activity.source + ' · ' + (activity.endedAt ? '已结束' : '未结束') + ' · 输入 ' + (activity.usage?.inputTokens ?? '未知') + ' / 输出 ' + (activity.usage?.outputTokens ?? '未知') + ' · ' + activity.observation.message));
     body.append(node('p', '阶段集中终审'));
     for (const batch of project.reviewStages?.rounds || []) {

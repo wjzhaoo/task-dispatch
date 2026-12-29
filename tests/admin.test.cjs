@@ -370,3 +370,29 @@ test('storage blocker and continuation failure reach overview and role status',a
   assert.ok(p.alerts.some(a=>a.code==='dispatch_blocked'));assert.ok(p.alerts.some(a=>a.code==='continuation'));
   assert.equal(p.connections[0].provider,'codex');assert.equal(desktop.status(identity).dispatch.blocked,true);
 });
+
+test('scoped console pushes committed changes once before the next heartbeat and unsubscribes cleanly',async t=>{
+  const {s}=await fixture(t);
+  const {admin,dispatcher,monitor}=s;
+  clearInterval(admin.heartbeat);
+  const workspaceKey=require('../runtime/core/service-registry.cjs').keyOf(s.store.state.projects.project.workspace);
+  const scoped=[],legacy=[];
+  const listen=(key,out)=>({workspaceKey:key,expires:Date.now()+60000,res:{end(){}},
+    send:(type,data)=>{if(type==='snapshot')out.push(data);}});
+  const first=listen(workspaceKey,scoped),second=listen(null,legacy);
+  admin.streams.add(first);admin.streams.add(second);
+  dispatcher.pause('project',true);
+  dispatcher.pause('project',false);
+  dispatcher.pause('project',true);
+  const revision=s.store.state.revision;
+  await new Promise(resolve=>setTimeout(resolve,100));
+  assert.equal(scoped.length,1);
+  assert.equal(legacy.length,0);
+  assert.equal(scoped[0].revision,revision);
+  assert.equal(scoped[0].projects[0].paused,true);
+  admin.publish(false);
+  assert.equal(legacy.length,1);
+  admin.streams.delete(first);admin.streams.delete(second);
+  await s.close();
+  assert.equal(monitor.listeners('change').includes(admin.onChange),false);
+});

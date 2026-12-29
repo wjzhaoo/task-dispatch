@@ -161,3 +161,41 @@ test('real waiting client stays alive across service restart and returns a job',
   assert.equal(await exited,0,error);assert.equal(JSON.parse(output).job.taskId,'T');assert.equal(fs.existsSync(file+'.wait.lock'),false);
  }finally{child?.kill();await s.close();}
 });
+
+test('plan-many authenticates CLI requests and decodes split UTF-8 only after checking bytes',async t=>{
+  const root=fs.mkdtempSync(path.resolve('tmp/desktop-batch-')),data=path.join(root,'service'),workspace=path.join(root,'work');
+  fs.mkdirSync(workspace); initialize(data);
+  const s=await serve(data);
+  t.after(async()=>{await s.close();fs.rmSync(root,{recursive:true,force:true});});
+  const attach=role=>registerDesktop(data,{workspace,role,clientId:crypto.randomUUID(),token:crypto.randomBytes(32).toString('hex')});
+  const brain=await attach('brain'),worker=await attach('worker');
+  const task={id:'first',title:'拆分中文字符',instructions:'逐项登记',acceptance:'通过',allowedPaths:['文件.txt']};
+  const payload={action:'plan-many',tasks:[task]};
+  await assert.rejects(call(data,brain,payload));
+  await require('./stage-fixture.cjs').startHttp(data,brain);
+  await assert.rejects(call(data,worker,payload),/Only brain/);
+  const wire=Buffer.from(JSON.stringify(payload)),split=wire.indexOf(Buffer.from('拆'))+1;
+  const result=await new Promise((resolve,reject)=>{
+    const req=require('node:http').request({host:'127.0.0.1',port:s.server.address().port,path:'/desktop',method:'POST',
+      headers:{Authorization:'Bearer '+brain.token,'Content-Type':'application/json'}},res=>{
+      const chunks=[];res.on('data',b=>chunks.push(b));
+      res.on('end',()=>resolve(JSON.parse(Buffer.concat(chunks))));
+    });
+    req.on('error',reject);req.write(wire.subarray(0,split));
+    setTimeout(()=>req.end(wire.subarray(split)),25);
+  });
+  assert.equal(result.created,1,JSON.stringify(result));
+  assert.equal(s.store.state.projects[brain.projectId].tasks.first.title,task.title);
+  const credential=path.join(data,'brain.json'),file=path.join(root,'任务.json');
+  fs.writeFileSync(credential,JSON.stringify({...brain,data}));
+  fs.writeFileSync(file,JSON.stringify({tasks:[task,{...task,id:'second',dependsOn:['first']}]}));
+  const cli=await execFile(process.execPath,[path.resolve('runtime/desktop-client.cjs'),'plan-many','--file',file,'--credential',credential,'--data',data]);
+  assert.deepEqual(JSON.parse(cli.stdout).items,[{id:'first',duplicate:true},{id:'second',duplicate:false}]);
+  const {readJson}=require('../runtime/core/request.cjs');
+  const exact=Buffer.alloc(1024*1024,32);wire.copy(exact);
+  assert.deepEqual(await readJson([exact]),payload);
+  await assert.rejects(readJson([exact,Buffer.from(' ')]),/Request too large/);
+  await assert.rejects(readJson([Buffer.from([34,0xff,34])]),/encoded|encoding/i);
+  await assert.rejects(call(data,brain,{action:'plan-many',tasks:[{...task,id:'large',instructions:'大'.repeat(350000)}]}),/Request too large/);
+  assert.deepEqual(Object.keys(s.store.state.projects[brain.projectId].tasks),['first','second']);
+});

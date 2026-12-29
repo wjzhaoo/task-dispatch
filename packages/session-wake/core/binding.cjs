@@ -47,7 +47,7 @@ function configuration({workspace, sessionId}, input, {inferModel = false} = {})
 
 async function verify(adapter, binding, workspace, timeoutMs = 15000) {
   const info = await bounded('Host verify', () => typeof adapter.verify === 'function'
-    ? adapter.verify(binding) : adapter.read(binding), timeoutMs);
+    ? adapter.verify(binding) : adapter.read(binding), timeoutMs, adapter);
   return assertIdentity(info, binding, workspace);
 }
 
@@ -57,7 +57,7 @@ async function prepareBinding(adapter, input, timeoutMs = 15000) {
   const provider = normalizeProvider(input.provider);
   let turnId = input.turnId;
   if (provider === 'codex' && !turnId) {
-    turnId = await bounded('Resolve Codex turn', () => adapter.resolveTurn?.(sessionId, workspace), timeoutMs);
+    turnId = await bounded('Resolve Codex turn', () => adapter.resolveTurn?.(sessionId, workspace), timeoutMs, adapter);
     if (!turnId) throw Error('Codex 缺少真实 turnId，请提供当前会话的真实回合 ID。');
   }
   const candidate = configuration(input, {...input, provider, threadId:sessionId, turnId}, {inferModel:true});

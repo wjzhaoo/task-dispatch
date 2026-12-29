@@ -10,6 +10,7 @@ const { Store, read, atomic } = require('./core/storage.cjs');
 const { Dispatcher } = require('./core/dispatcher.cjs');
 const { Desktop } = require('./core/desktop.cjs');
 const { validateConfig } = require('./core/config.cjs');
+const { readJson } = require('./core/request.cjs');
 async function serve(root, { wakeAdapter, port = 0, logger = () => {} } = {}) {
   const config = read(path.join(root, 'config.json')); validateConfig(config);
   const store = new Store(root);
@@ -21,7 +22,7 @@ async function serve(root, { wakeAdapter, port = 0, logger = () => {} } = {}) {
   const syncRegistry = () => {
     const registry = require('./core/service-registry.cjs');
     const result = registry.tryRegister(store.root, registry.workspacesOf(store.state));
-    if (result.error) dispatcher.registryError = result.error;
+    dispatcher.registryError = result.error;
   };
   const desktop = new Desktop(dispatcher);
   // [AI-added] 2026-09-15 18:56
@@ -32,6 +33,11 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
   const admin = new (require('./admin.cjs').Admin)({ monitor, dispatcher, desktop, token, stop: () => close() });
   syncRegistry();
   try { dispatcher.recover(); } catch (e) { monitor.close(); admin.close(); store.close(); throw e; }
+  const capture=store.onCommit;
+  store.onCommit=(state,previous)=>{
+    try { capture(state,previous); }
+    finally { wake.committed(state,previous); }
+  };
   const waiters = new Set();
   const server = http.createServer(async (req, res) => {
     if (await admin.handle(req, res)) return;
@@ -44,11 +50,9 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
       const requestStarted = Date.now();
       try { identity = desktop.authenticate((req.headers.authorization || '').replace(/^Bearer /, ''), {allowPending:true}); }
       catch (e) { return reply(401, { error: e.message }); }
-      res.once('finish', () => { if (observedAction && !identity.pending) monitor.contact(identity, observedAction, res.statusCode, Date.now() - requestStarted, { ...observedInput, ...observedResult }); });
+      res.once('finish', () => { if (!stopping && observedAction && !identity.pending) monitor.contact(identity, observedAction, res.statusCode, Date.now() - requestStarted, { ...observedInput, ...observedResult }); });
       try {
-        let body = '';
-        for await (const chunk of req) { body += chunk; if (Buffer.byteLength(body) > 1024 * 1024) throw Error('Request too large'); }
-        const v = JSON.parse(body);
+        const v = await readJson(req);
         observedAction = v.action; observedInput = { taskId: v.taskId, attemptId: v.attemptId };
         const waited = identity.pending === true;
         if (waited) {
@@ -85,6 +89,7 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
         if (v.action === 'attention-ack') return reply(200,require('./core/brain-attention.cjs').acknowledge(desktop,identity,v));
         if (v.action === 'claim') return reply(200, desktop.completion(identity) || {job:desktop.claim(identity)});
         if (v.action === 'submit') return reply(200, desktop.submit(identity, v));
+        if (v.action === 'plan-many') return reply(200, desktop.planMany(identity, v.tasks));
         if (v.action === 'plan') return reply(200, desktop.plan(identity, v.task));
         if (v.action === 'closeout') return reply(200, desktop.closeout(identity, v));
         if (v.action === 'progress') return reply(200, desktop.progress(identity, v));
@@ -117,7 +122,8 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
     if (req.method === 'GET' && req.url.startsWith('/ready')) {
       const url = new URL(req.url, 'http://127.0.0.1');
       if (url.pathname !== '/ready') return reply(404, {error:'Not found'});
-      try { return reply(200, {ready:!stopping, connectionProtocol:require('./core/connection.cjs').PROTOCOL, ...require('./core/connection.cjs').ready(desktop, Object.fromEntries(url.searchParams))}); }
+      try { return reply(200, {ready:!stopping, connectionProtocol:require('./core/connection.cjs').PROTOCOL,
+        workProtocol:require('./core/work-gate.cjs').PROTOCOL, ...require('./core/connection.cjs').ready(desktop, Object.fromEntries(url.searchParams))}); }
       catch (error) { return reply(400,{error:error.message}); }
     }
     // [AI-added] 2026-09-14 19:48
@@ -125,9 +131,7 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
     if (req.method !== 'POST' || req.url !== '/command') return reply(404, { error: 'Not found' });
     if (stopping) return reply(409, { error: 'Service stopping' });
     try {
-      let body = '';
-      for await (const chunk of req) { body += chunk; if (Buffer.byteLength(body) > 1024 * 1024) throw Error('Request too large'); }
-      const v = JSON.parse(body);
+      const v = await readJson(req);
       switch (v.action) {
         case 'create-web-project': { const result = require('./core/project-setup.cjs').create(dispatcher, v.setup); syncRegistry(); return reply(200, result); }
         case 'add-project': dispatcher.addProject(v.project); syncRegistry(); break;
@@ -176,24 +180,29 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
   }
   try { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); }); }
   catch (e) { monitor.close(); admin.close(); store.close(); throw e; }
-  atomic(path.join(root, 'endpoint.json'), { pid: process.pid, port: server.address().port, version: require('../package.json').version });
+  atomic(path.join(root, 'endpoint.json'), { pid: process.pid, port: server.address().port, workProtocol:require('./core/work-gate.cjs').PROTOCOL, version: require('../package.json').version });
   serviceLog({at:new Date().toISOString(),level:'info',event:'service_started',runtimeVersion:require('../package.json').version,nodeVersion:process.version,instanceId:monitor.instanceId,pid:process.pid,port:server.address().port,dataRoot:root});
   let nextMaintenance = 0;
   const maintenance = () => {
-    if (Date.now() < nextMaintenance) return;
+    if (Date.now() < nextMaintenance || dispatcher.active.size) return;
     nextMaintenance = Date.now() + 60000;
     try {
       const m = require('./core/maintenance.cjs'), p = m.plan(dispatcher);
       let reclaimed = 0;
-      if (p.policy.automatic && p.entries.length) reclaimed = m.apply(dispatcher, p.previewId).reclaimedBytes;
+      if (p.policy.automatic && p.entries.length) {
+        const result = m.apply(dispatcher, p.previewId, Date.now(), true);
+        if (result) reclaimed = result.reclaimedBytes;
+        else nextMaintenance = Date.now() + 5000;
+      }
       dispatcher.storageBlocked = p.totalBytes - reclaimed > p.policy.maxBytes;
       dispatcher.storageStatus = { totalBytes:p.totalBytes-reclaimed,maxBytes:p.policy.maxBytes,blocked:dispatcher.storageBlocked,checkedAt:new Date().toISOString() };
     } catch (e) { dispatcher.storageBlocked = true; dispatcher.storageStatus = { blocked: true, error: e.message }; }
   };
   maintenance();
   timer = setInterval(() => {
-    monitor.tick();
+    if (admin.streams.size) monitor.tick();
       // [AI-added] 2026-09-22 09:20: No agent wake while durable receipt recovery is pending.
+      if (dispatcher.registryError && Date.now() >= nextMaintenance) syncRegistry();
       maintenance(); dispatcher.tick(); if(!dispatcher.pendingSettlements.size)wake.tick();
     if (!usageCollection && Date.now() >= nextUsageCollection && !stopping) {
       nextUsageCollection = Date.now() + 300000;

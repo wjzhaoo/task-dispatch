@@ -1,6 +1,26 @@
 // [AI-added] 2026-09-22 09:55: Historical counts survive mutable task resets and duplicate transport events.
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {summary}=require('../runtime/core/workflow-metrics.cjs');
+
+test('first review and repeated triggers survive retries without mixing revisions or counting missing evidence',()=>{
+ const {reviewHistory,prompt}=require('../runtime/core/contracts.cjs');
+ const attempts=['部分失败','重名','错序','恢复'].map((message,i)=>({id:'r'+i,role:'reviewer',contractRevision:1,
+  artifactId:'a'+i,settled:true,decision:{verdict:'needs_fix',findings:[{key:'copy',message}]}}));
+ const task={id:'T',attempts};
+ const events=attempts.map(r=>({type:'review_decision',id:r.id,role:'reviewer',verdict:'needs_fix',attemptId:r.id,taskId:'T',projectId:'p'}));
+ const project={id:'p',tasks:{T:task}};
+ const report=summary({projects:{p:project},events})[0];
+ assert.equal(report.firstReviews,1);assert.equal(report.firstReviewPasses,0);
+ assert.equal(report.tasks[0].reviewFindings,4);
+ assert.equal(reviewHistory(task,2).length,0);
+ const history=reviewHistory(task,1);
+ assert.deepEqual(history.map(r=>r.findings[0].message),['部分失败','重名','错序','恢复']);
+ const text=prompt(project,task,{role:'reviewer',contractRevision:1,id:'next'});
+ for(const r of history)assert.ok(text.includes(r.findings[0].message));
+ delete attempts[0].decision;attempts[0].submissionHash='missing';
+ assert.equal(reviewHistory(task,1)[0].missing,true);
+ assert.equal(summary({projects:{p:project},events})[0].tasks[0].reviewFindings,null);
+});
 test('repairs pair only the same task and artifact, deduplicate event ids and retain missing-history flags',()=>{
  const state={projects:{p:{id:'p',tasks:{T:{id:'T',repairs:0,attempts:[{id:'r',role:'reviewer',claimedAt:'x',settled:true},{id:'b',role:'brain',settled:true},{id:'prepared',role:'brain'}]}}}},events:[]};
  const add=(id,type,other={})=>state.events.push({id,type,projectId:'p',taskId:'T',...other});

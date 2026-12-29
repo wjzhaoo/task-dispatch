@@ -9,6 +9,14 @@ function start(desktop,identity,input){
  const activityId=input.activityId||id();require('./contracts.cjs').name(activityId);
  const old=p.brainActivities?.[activityId];
  if(old){if(old.kind!==input.kind||old.source!==input.source||old.clientId!==identity.clientId)throw Error('Conflicting brain activity');return {activityId,duplicate:true};}
+ // A blocked job may need the brain to reconcile its own unknown outcome.
+ // This grants access to the existing alert only, never another work item.
+ const recovery = input.kind==='troubleshooting' && !require('./work-gate.cjs').taskExecuting(p) &&
+   !desktop.d.active.has(p.id) && !desktop.d.pendingSettlements.size && (
+   Object.values(p.tasks).some(t=>['uncertain','blocked'].includes(t.state) && t.attention && input.source==='attention:'+t.attention.id) ||
+   Object.values(p.reviewStages||{}).some(b=>b.state==='blocked' && input.source==='stage:'+b.alertId));
+ if (!recovery) desktop.d.work.assertPlanning(p.id);
+ desktop.d.work.require(p.id);
  const b=p.bindings.brain,at=new Date().toISOString();
  desktop.store.change(s=>{const q=s.projects[p.id];q.brainActivities||={};q.brainActivities[activityId]={id:activityId,role:'brain',kind:input.kind,source:input.source,clientId:identity.clientId,startedAt:at,provider:b.wake?.provider||b.provider||'unknown',usageBinding:structuredClone(b.wake||{provider:b.provider||'unknown',threadId:b.sessionId})};desktop.store.event(s,'brain_activity_started',{projectId:p.id,activityId,kind:input.kind,source:input.source});});
  return {activityId};
@@ -19,7 +27,9 @@ function end(desktop,identity,input){
  const usage=input.usage?require('./usage.cjs').normalize(input.usage):null;
  if(a.usage&&usage&&JSON.stringify(a.usage)!==JSON.stringify(usage))throw Error('Conflicting activity usage');
  if(a.settledAt&&(!usage||a.usage))return {ok:true,duplicate:true};
- desktop.store.change(s=>{const r=s.projects[identity.projectId].brainActivities[input.activityId];r.settledAt||=new Date().toISOString();r.settled=true;if(usage)r.usage=usage;desktop.store.event(s,'brain_activity_ended',{projectId:identity.projectId,activityId:r.id});});return {ok:true};
+ desktop.store.change(s=>{const r=s.projects[identity.projectId].brainActivities[input.activityId];r.settledAt||=new Date().toISOString();r.settled=true;if(usage)r.usage=usage;desktop.store.event(s,'brain_activity_ended',{projectId:identity.projectId,activityId:r.id});});
+ desktop.d.work.refresh();
+ return {ok:true};
 }
 function autoStart(desktop,identity,kind,source){
  const key=require('./storage.cjs').sha(source+identity.clientId).slice(0,40);

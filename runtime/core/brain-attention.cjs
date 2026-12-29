@@ -29,7 +29,7 @@ function reconcile(d,projectId){
 function job(p){
  const t=Object.values(p.tasks).find(t=>actionable(t,p));
  return t?{kind:'task_attention',projectId:p.id,taskId:t.id,alertId:t.attention.id,role:'brain',cwd:p.workspace,
-  prompt:'项目 '+p.id+' 的任务 '+t.id+' 处于 '+t.attention.kind+' 状态需要大脑处理：'+t.attention.message+'。先 claim 读取状态与相关差异，查清原因并实际处置：使用大脑凭据执行 retry、assign --retry、task-budget、revise-task，或登记带 supersedes 的替代任务。替代任务 accepted 后旧阻塞才可 resolve-task；不得直接伪造 accepted。可安全解决的内部问题应继续处理，不得只报告问题、确认通知后 park。涉及新增用户授权、真实外部调用或费用时向用户求助，原因未核实前不盲目重试。任务脱离 blocked/uncertain，或已登记并注册带 supersedes 的替代任务后，用 attention-ack --task '+t.id+' --alert-id '+t.attention.id+' 结算通知。确实需要等待用户决定时，必须在该命令增加 --wait-reason "具体需要用户决定或提供的事项"，服务会保留等待用户告警；不得把普通确认当作完成处置。'}:null;
+  prompt:'项目 '+p.id+' 的任务 '+t.id+' 处于 '+t.attention.kind+' 状态需要大脑处理：'+t.attention.message+'。若有状态不确定的任务，先只读核对进程和回执，在原任务及写入进程确认停止前禁止改动文件或启动其他工作。先 claim 读取状态与相关差异，查清原因并实际处置：使用大脑凭据执行 retry、assign --retry、task-budget、revise-task，或登记带 supersedes 的替代任务。替代任务 accepted 后旧阻塞才可 resolve-task；不得直接伪造 accepted。可安全解决的内部问题应继续处理，不得只报告问题、确认通知后 park。涉及新增用户授权、真实外部调用或费用时向用户求助，原因未核实前不盲目重试。任务脱离 blocked/uncertain，或已登记并注册带 supersedes 的替代任务后，用 attention-ack --task '+t.id+' --alert-id '+t.attention.id+' 结算通知。确实需要等待用户决定时，必须在该命令增加 --wait-reason "具体需要用户决定或提供的事项"，服务会保留等待用户告警；不得把普通确认当作完成处置。'}:null;
 }
 function acknowledge(desktop,identity,input){
  if(identity.role!=='brain')throw Error('Only brain can acknowledge task attention');

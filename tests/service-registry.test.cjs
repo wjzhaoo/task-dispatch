@@ -153,3 +153,22 @@ test('pruneInvalid removes only dead index entries and keeps services with live 
   // Surviving entries stay visible in the catalog afterwards.
   assert.deepEqual(registry.catalog({ file, home: path.join(temp, 'home') }).map(entry => path.resolve(entry.workspace)).sort(), [live, kept, busy].map(item => path.resolve(item)).sort());
 });
+
+test('registry registration and pruning refuse overlapping read-modify-write operations',t=>{
+  const root=fs.mkdtempSync(path.resolve('tmp/index-contended-')),file=path.join(root,'index.json');
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const registry=require('../runtime/core/service-registry.cjs');
+  const {withExclusiveUpdate}=require('../runtime/core/exclusive-record.cjs');
+  const first=path.join(root,'first'),second=path.join(root,'second');
+  fs.mkdirSync(first);fs.mkdirSync(second);
+  registry.register(first,[path.join(root,'work')],{file});
+  const before=fs.readFileSync(file);
+  withExclusiveUpdate(file,()=>{
+    assert.throws(()=>registry.register(second,[],{file}),/占用/);
+    assert.throws(()=>registry.pruneInvalid({file}),/占用/);
+    assert.deepEqual(fs.readFileSync(file),before);
+  });
+  registry.register(second,[],{file});
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(file)).services).length,2);
+  assert.equal(fs.existsSync(file+'.lock'),false);
+});

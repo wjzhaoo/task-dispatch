@@ -4,7 +4,7 @@ const activities=require('../runtime/core/brain-activities.cjs'),usage=require('
 function fixture(t){
  const base=path.resolve('tmp/metrics-batch-20260922');fs.mkdirSync(base,{recursive:true});const root=fs.mkdtempSync(path.join(base,'activities-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const thread='11111111-1111-1111-1111-111111111111',p={id:'p',tasks:{T:{id:'T',attempts:[]}},bindings:{brain:{clientId:'brain',wake:{provider:'codex',threadId:thread}}}};
- const store={state:{projects:{p},events:[]},change(fn){fn(this.state);},event(s,type,data){s.events.push({id:String(s.events.length),type,...data});}},d={store,receiptPath:id=>path.join(root,id)},desktop={store,assertBinding(i){assert.equal(i.clientId,'brain');}},identity={projectId:'p',role:'brain',clientId:'brain'};
+ const store={state:{projects:{p},events:[]},change(fn){fn(this.state);},event(s,type,data){s.events.push({id:String(s.events.length),type,...data});}},d={store,receiptPath:id=>path.join(root,id)},desktop={store,d:{work:{assertPlanning(){},require(){},refresh(){}}},assertBinding(i){assert.equal(i.clientId,'brain');}},identity={projectId:'p',role:'brain',clientId:'brain'};
  const log=path.join(root,'rollout-'+thread+'.jsonl'),at=n=>'2026-01-01T00:00:0'+n+'Z',row=(n,i)=>JSON.stringify({timestamp:at(n),type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{input_tokens:i,cached_input_tokens:0,output_tokens:i/10,reasoning_output_tokens:0}}}});
  return {root,log,p,d,desktop,identity,at,row,thread};
 }

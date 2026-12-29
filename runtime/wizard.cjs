@@ -59,6 +59,8 @@ async function start(root, { port, connection } = {}) {
     try {
       const client=serviceClient(root), status=await client.request(undefined,'ready'+query);
       if(status.connectionProtocol!==require('./core/connection.cjs').PROTOCOL)throw Object.assign(Error('服务 connect 接口版本不匹配；请在授权范围内重启对应项目服务。'),{protocolMismatch:true});
+      if(connection && status.workProtocol!==require('./core/work-gate.cjs').PROTOCOL)
+        throw Object.assign(Error('当前项目服务未支持相同的文件互斥协议。请核实旧任务及写入进程已停止，再升级并重启该服务。'),{protocolMismatch:true});
       return status.ready ? {...status,request:client.request} : null;
     } catch(error) {
       if(error.status===404)throw Error('运行中的服务尚不支持 connect 接口（GET /ready 返回 404）；请在授权范围内重启对应项目服务。');

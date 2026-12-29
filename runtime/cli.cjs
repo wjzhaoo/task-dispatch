@@ -37,7 +37,7 @@ async function main() {
   finish-project PROJECT_ID | reopen-project PROJECT_ID
   stop                                   interrupt agents and persist state
   unlock                                 remove lock only if owner PID is gone
-  doctor                                 inspect service configuration
+  doctor                                 inspect configuration and coordination records
 All commands require --data DIRECTORY. Projects use existing Desktop sessions; this service does not launch headless models.`); return;
   }
   // [AI-added] 2026-09-17 11:46
@@ -53,7 +53,8 @@ All commands require --data DIRECTORY. Projects use existing Desktop sessions; t
   if (command === 'unlock') { Store.unlock(root); console.log('Stale lock removed'); return; }
   if (command === 'doctor') {
     const c = read(path.join(root, 'config.json')); require('./server.cjs').validateConfig(c);
-    console.log(JSON.stringify({ node: process.version, data: root, maxConcurrent: c.maxConcurrent }, null, 2)); return;
+    const records = require('./core/exclusive-record.cjs').inspectCoordination();
+    console.log(JSON.stringify({ node: process.version, data: root, maxConcurrent: c.maxConcurrent, records }, null, 2)); return;
   }
   if (command === 'start') {
     // [AI-added] 2026-09-16: Web launcher requests a stable uncommon port; tests may keep ephemeral ports.

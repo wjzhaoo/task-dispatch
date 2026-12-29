@@ -49,6 +49,7 @@ class Desktop {
       if((!sessionId && (!connection?.provider || require('./platforms.cjs').continuationMode(connection.provider)!=='wait')) || typeof token!=='string'||!/^[a-f0-9]{64}$/.test(token))throw Error('Handover requires a verified wake session or explicit wait provider and a new token');
       const next={previousClientId:old.clientId,clientId,tokenHash:sha(token),sessionId,capabilities:caps,...(connection?{connection}:{}),...(managedRebind?{invitationId:rebindInvitationId}:{})};
       // [AI-added] 2026-09-16 21:34
+      if (recover) this.d.work.assertHandover(p.id);
       const pending=p.handovers?.[key],differentPending=pending&&JSON.stringify(pending)!==JSON.stringify(next);
       if(differentPending&&!recover)throw Error('Another session is already waiting for handover');
       if(!pending||differentPending)this.store.change(s=>{const q=s.projects[p.id];q.handovers||={};q.handovers[key]=next;this.store.event(s,'desktop_handover_requested',{projectId:p.id,binding:key,from:old.clientId,to:clientId,...(differentPending?{supersededClientId:pending.clientId}:{})});});
@@ -105,12 +106,17 @@ class Desktop {
     const key=targetRole==='reviewer'?'reviewer':target ? bindingKey({role:'worker',workerId:target}) : bindingKey(identity);
     if (key!==bindingKey(identity) && identity.role!=='brain') throw Error('Only brain can detach another worker');
     const p=this.store.state.projects[identity.projectId];
-    const unfinished=require('./handover.cjs').pendingWork(p,key);
-    if(key==='reviewer'&&unfinished)require('./pre-review.cjs').disconnect(this.d,p,p.bindings.reviewer.clientId);
-    else if(this.d.active.has(p.id) || unfinished) throw Error('Binding has an unfinished attempt; submit or block it before detach');
     if(!p.bindings[key])throw Error('Binding not found');
     if(p.handovers?.[key])throw Error('Binding has pending handover; complete it before detach');
-    this.store.change(s=>{delete s.projects[p.id].bindings[key];this.store.event(s,'desktop_detached',{projectId:p.id,binding:key});});
+    this.d.work.assertHandover(p.id);
+    const unfinished=require('./handover.cjs').pendingWork(p,key);
+    if(unfinished && key!=='reviewer') throw Error('Binding has an unfinished attempt; submit or block it before detach');
+    if(unfinished)this.d.work.require(p.id);
+    this.store.transaction(()=>{
+      if(unfinished)require('./pre-review.cjs').disconnect(this.d,p,p.bindings.reviewer.clientId);
+      this.store.change(s=>{delete s.projects[p.id].bindings[key];this.store.event(s,'desktop_detached',{projectId:p.id,binding:key});});
+    });
+    this.d.work.refresh();
     return {detached:true,binding:key};
   }
   assign(identity, input) {
@@ -170,6 +176,7 @@ class Desktop {
     if(this.d.pendingSettlements.size)return null;
     const p = this.store.state.projects[identity.projectId];
     if (p.paused || p.completedAt || require('./startup.cjs').waiting(p)) return null;
+    if(identity.role==='brain' && require('./work-gate.cjs').taskExecuting(p))return null;
     const hasAttention=identity.role==='brain'&&(require('./scope-recovery.cjs').job(p)||require('./brain-attention.cjs').job(p));
     const resumed = job => require('./resume-wake.cjs').received(this.store, identity, job);
     const batchJob=hasAttention?null:require('./stage-review.cjs').claim(this,identity);if(batchJob)return resumed(batchJob);
@@ -179,6 +186,7 @@ class Desktop {
       if (bindingKey(r) !== bindingKey(identity)) continue;
       if(r.scopeRecovery?.clientId && r.scopeRecovery.clientId!==identity.clientId)continue;
       if (r.claimedBy && r.claimedBy !== identity.clientId) throw Error('Attempt belongs to another client');
+      if (!this.d.work.enter(p.id)) return null;
       const key = bindingKey(identity);
       if (!r.claimedBy || p.bindings[key].armed) this.store.change(s => {
         const q = s.projects[p.id], run = q.tasks[t.id].attempts.at(-1);
@@ -196,14 +204,15 @@ class Desktop {
         : job;
       const scope=require('./scope-recovery.cjs').job(current);
       // [AI-added] 2026-09-14 22:53
-      if(scope){require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','scope:'+scope.alertId);return withParkHint(scope);}
+      if(scope){if(!this.d.work.enter(p.id))return null;require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','scope:'+scope.alertId);return withParkHint(scope);}
       // [AI-added] 2026-09-19: Attention bypasses the in-flight gate; a task that is itself
       // uncertain would otherwise make its own attention permanently unclaimable.
       const attention=require('./brain-attention.cjs').job(current);
-      if(attention){require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','attention:'+attention.alertId);return withParkHint(attention);}
+      if(attention){if(!this.d.work.enter(p.id))return null;require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','attention:'+attention.alertId);return withParkHint(attention);}
       if(Object.values(current.tasks).some(t=>['running','reviewing','uncertain'].includes(t.state)))return null;
       const planning=require('./planning.cjs').job(current);
       if(planning){
+        if(!this.d.work.enter(p.id))return null;
         require('./brain-activities.cjs').autoStart(this,identity,'planning','planning:'+planning.planningId);
         if(current.bindings.brain.armed)this.store.change(s=>{const b=s.projects[p.id].bindings.brain;b.armed=false;delete b.armedAt;});
         // [AI-added] 2026-09-14 22:53
@@ -217,16 +226,21 @@ class Desktop {
     const p=this.store.state.projects[identity.projectId];
     return p.completedAt ? {completed:true,projectId:p.id,completedAt:p.completedAt,message:'项目已结束，全部已登记任务已通过或由已通过的替代任务解决。结束当前回合，不再调用 wait/park；新增工作由管理员 reopen-project 后再接入。'} : null;
   }
-  status(identity) {
+  status(identity, {compact = false} = {}) {
     this.assertBinding(identity);
     const p = this.store.state.projects[identity.projectId];
     return { projectId: p.id, workspace: p.workspace, role: identity.role, workerId:identity.workerId, paused: !!p.paused,
       completed: !!p.completedAt, turns: p.turns, projectAttempts:p.turns, maxTurns: p.maxTurns, projectBudgetEnabled:p.projectBudgetEnabled, budgetExhausted: attempts.projectExhausted(p),
       wakeEnabled: !!p.bindings?.[bindingKey(identity)]?.wake,
-      dispatch:require('./maintenance.cjs').dispatchStatus(this.d),
+      dispatch:require('./maintenance.cjs').dispatchStatus(this.d,p.id),
       storageRecovery:this.d.settlementStatus(p.id),
-      usage:require('./usage.cjs').summary(this.store.state,p.id),
-      reviewStages:require('./stage-review.cjs').summary(p),
+      ...(compact ? {compact:true,taskCount:Object.keys(p.tasks).length,
+        reviewStages:{mode:'stage',rounds:Object.values(p.reviewStages||{}).filter(b=>!require('./stage-review.cjs').ended(b))
+          .map(({id,stageId,state,error,goalId})=>({id,stageId,state,error,goalId}))}
+      } : {
+        usage:require('./usage.cjs').summary(this.store.state,p.id),
+        reviewStages:require('./stage-review.cjs').summary(p)
+      }),
       handoverPending:!!p.handovers?.[bindingKey(identity)],
       staffing:p.staffing||null, executionMode:'serial-shared-workspace',
       ...(p.webSetup ? { brief: require('./goals.cjs').brief(p), peerSetupManagedBy: 'web', ...require('./goals.cjs').summary(p) } : {}),
@@ -236,7 +250,8 @@ class Desktop {
       reviewerOnline:require('./pre-review.cjs').online(this.d,p),
       connections:Object.entries(p.bindings||{}).map(([key,b])=>({binding:key,sessionId:b.sessionId,wakeEnabled:!!b.wake,provider:b.provider||null,continuationError:b.continuationError||null,armed:!!b.armed,armedAt:b.armedAt||null,wakeState:b.armed?'standby_authorized':b.wake?'not_parked':'unconfigured'})),
       boundRoles: Object.keys(p.bindings || {}),
-      tasks: Object.values(p.tasks).map(t => ({ id: t.id, goalId: t.goalId, title: t.title, state: t.state, dependsOn: t.dependsOn || [], supersedes:t.supersedes||[],resolution:t.resolution||null,contractRevision:t.contractRevision,stageId:t.stageId,roundId:t.roundId,stageHeld:!!t.stageHeld,
+      tasks: Object.values(p.tasks).filter(t => !compact || ['blocked','uncertain','running','reviewing'].includes(t.state) || t.scopeRecovery || (t.scopeAlert&&!t.scopeAlert.acknowledged) ||
+        (t.attention&&!t.attention.acknowledged) || (['ready','review_ready'].includes(t.state) && attempts.exhausted(t))).map(t => ({ id: t.id, goalId: t.goalId, title: t.title, state: t.state, dependsOn: t.dependsOn || [], supersedes:t.supersedes||[],resolution:t.resolution||null,contractRevision:t.contractRevision,stageId:t.stageId,roundId:t.roundId,stageHeld:!!t.stageHeld,
         error: t.error || null, scopeReturns:t.scopeReturns||0,scopeRecoveryPaths:t.scopeRecovery?.targets.map(x=>x.path),scopeAlert:t.scopeAlert||null, attention:t.attention||null, plannedWorkerId:t.plannedWorkerId,currentWorkerId:t.currentWorkerId,plannedRequiredCapability:t.plannedRequiredCapability,attemptCounts:attempts.counts(t),maxAttempts:t.maxAttempts,budgetExhausted:attempts.exhausted(t),requiredCapability:t.requiredCapability,waitingForWorker:t.state==='ready'&&!matches(p,t) })) };
   }
   finishProject(identity) {
@@ -275,6 +290,7 @@ class Desktop {
   preflight(identity,{taskId,attemptId}){
     const p=this.store.state.projects[identity.projectId],t=p?.tasks[taskId],r=t?.attempts.at(-1);
     if(p?.archivedAt||p?.bindings?.[bindingKey(identity)]?.clientId!==identity.clientId||!r||r.id!==attemptId||r.settled||r.role!==identity.role||bindingKey(r)!==bindingKey(identity)||r.claimedBy!==identity.clientId)throw Error('Preflight identity or active attempt mismatch');
+    this.d.work.require(p.id);
     const before=r.role==='worker'?loadSnapshot(this.d.artifacts,r.baselineId).files:r.delivery.reviewManifest;
     const after=manifest(r.role==='worker'?p.workspace:r.delivery.cwd,r.role==='worker'?r.snapshotPolicy:r.reviewPolicy);
     const changed=changes(before,after).filter(c=>!ignored(c.path,r.role==='worker'?r.snapshotPolicy:r.reviewPolicy));
@@ -304,6 +320,7 @@ class Desktop {
     if (r !== t.attempts.at(-1)) throw Error('Stale attempt');
     parseResult(text, { ...identity, taskId, attemptId, artifactId: r.artifactId });
     // [AI-added] 2026-09-22 09:20: A retry reuses the original receipt and original candidate.
+    this.d.work.require(p.id);
     const receiptFile=this.d.receiptPath(r.id),normalizedUsage=require('./usage.cjs').normalize(usage);
     let receipt;
     if(fs.existsSync(receiptFile)){
@@ -320,11 +337,36 @@ class Desktop {
     const current=this.store.state.projects[p.id].tasks[t.id];
     return { ok: !this.d.pendingSettlements.has(r.id),receiptPersisted:true,settlementPending:this.d.pendingSettlements.has(r.id),state: current.state, ...this.settlementStep(identity,current) };
   }
-  plan(identity, task) {
+  assertPlanner(identity) {
     if (identity.role !== 'brain') throw Error('Only brain can create tasks');
     this.assertBinding(identity);
     require('./startup.cjs').assertStarted(this.store.state.projects[identity.projectId]);
-    const old = this.store.state.projects[identity.projectId].tasks[task.id];
+  }
+  plan(identity, task) {
+    this.assertPlanner(identity);
+    const item = this.#planEntry(identity, task);
+    if (item.duplicate) return { ok: true, duplicate: true };
+    return this.planned();
+  }
+  planMany(identity, tasks) {
+    this.assertPlanner(identity);
+    if (!Array.isArray(tasks) || !tasks.length) throw Error('tasks must be a non-empty array');
+    const ids = tasks.map(task => require('./contracts.cjs').name(task?.id));
+    if (new Set(ids).size !== ids.length) throw Error('Duplicate task id in batch');
+    // Hold the gate across validation, the single durable write and any rollback.
+    const items = this.d.work.run(identity.projectId, () =>
+      this.store.transaction(() => tasks.map(task => this.#planEntry(identity, task))));
+    const created = items.filter(item => !item.duplicate).length;
+    return { ...(created ? this.planned() : {ok:true,duplicate:true}), created, items };
+  }
+  planned() {
+    this.d.tick();
+    return { ok:true, queued:true, dispatch:require('./maintenance.cjs').dispatchStatus(this.d),
+      message:'任务已登记到草案；由大脑 stage-register 提交完整阶段计划后才会派发。' };
+  }
+  #planEntry(identity, task) {
+    const id = require('./contracts.cjs').name(task?.id);
+    const old = this.store.state.projects[identity.projectId].tasks[id];
     if (old) {
       const p = this.store.state.projects[identity.projectId];
       if (p.goals && old.goalId !== require('./goals.cjs').taskGoal(p, task.goalId)) throw Error('任务编号已用于其他目标，请使用当前目标前缀的新编号');
@@ -333,25 +375,33 @@ class Desktop {
       if (JSON.stringify(old.supersedes||[]) !== JSON.stringify(task.supersedes||[]) || (old.supersedeReason||null)!==(task.supersedeReason||null)) throw Error('Conflicting replacement relationship');
       if (old.plannedWorkerId !== (task.workerId||'default') || old.plannedRequiredCapability !== (task.requiredCapability??null)) throw Error('Conflicting worker assignment');
       if (old.validationProfile !== task.validationProfile) throw Error('Conflicting validation profile');
-      return { ok: true, duplicate: true };
+      return { id, duplicate:true };
     }
     const staffing=this.store.state.projects[identity.projectId].staffing;
     if(staffing) {
       const selected=staffing.workers.find(w=>w.workerId===(task.workerId||'default'));
       if(!selected || task.requiredCapability!==selected.capability)throw Error('Task must name an assessed workerId and its requiredCapability');
     }
-    this.d.addTask(identity.projectId, task); this.d.tick(); return { ok: true, queued:true, dispatch:require('./maintenance.cjs').dispatchStatus(this.d), message:'任务已登记到草案；由大脑 stage-register 提交完整阶段计划后才会派发。' };
+    this.d.addTask(identity.projectId, task);
+    return { id, duplicate:false };
   }
   closeout(identity,input) { return require('./planning.cjs').closeout(this,identity,input); }
   staff(identity,input) {
     this.assertBinding(identity);
     if(identity.role!=='brain')throw Error('Only brain can assess staffing');
     const p = this.store.state.projects[identity.projectId];
-    if (p.goals) return require('./project-setup.cjs').configureTeam(this, p.id, input.staffing?.workers);
+    if (p.goals) return {...require('./project-setup.cjs').configureTeam(this, p.id, input.staffing?.workers), missingWorkerIds:[]};
     const staffing=require('./bindings.cjs').staffing(input.staffing);
-    if(JSON.stringify(p.staffing)===JSON.stringify(staffing))return {ok:true,duplicate:true,workspace:p.workspace,staffing};
+    const missingWorkerIds = [];
+    for (const worker of staffing.workers) {
+      const binding = p.bindings?.[bindingKey({role:'worker',workerId:worker.workerId})];
+      if (!binding) missingWorkerIds.push(worker.workerId);
+      else if (!require('./bindings.cjs').supports(binding,worker.capability)) throw Error('已有执行员能力不匹配，请先显式改绑');
+    }
+    const result = {ok:true,workspace:p.workspace,staffing,missingWorkerIds};
+    if(JSON.stringify(p.staffing)===JSON.stringify(staffing))return {...result,duplicate:true};
     this.store.change(s=>{s.projects[identity.projectId].staffing=staffing;this.store.event(s,'staffing_assessed',{projectId:identity.projectId,...staffing});});
-    return {ok:true,workspace:p.workspace,staffing};
+    return result;
   }
   progress(identity, v) {
     const r = this.store.state.projects[identity.projectId]?.tasks[v.taskId]?.attempts.at(-1);

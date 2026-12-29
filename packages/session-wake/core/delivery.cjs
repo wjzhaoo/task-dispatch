@@ -10,7 +10,7 @@ function errorText(error, repair) {
 
 async function repairHost(adapter, error, timeoutMs) {
   if (!adapter?.repairBridge || !(error.restartable || error.repairAction)) return null;
-  return host.bounded('Host repair', () => adapter.repairBridge(error), timeoutMs);
+  return host.bounded('Host repair', () => adapter.repairBridge(error), timeoutMs, adapter);
 }
 
 // Notice access is synchronous. update must durably reserve "sending" before

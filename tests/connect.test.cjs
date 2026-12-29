@@ -165,8 +165,24 @@ test('retired client commands and service actions are rejected without mutating 
 test('invitation and Skill instructions reuse an explicitly selected platform',()=>{
   const {buildInvitation}=require('../runtime/core/invitations.cjs');
   const text=buildInvitation({role:'worker',workerId:'default',capability:'general',workspace:process.cwd(),dataRoot:path.resolve('tmp/service'),clientPath:cli,referencePath:path.resolve('skills/task-dispatch/references/connection.md')}).text;
+  assert.match(text,/^node '.+desktop-client\.cjs' connect .+--workspace '.+' --data '.+'/m);
   assert.match(text,/不重复询问/);assert.match(text,/仅缺少平台信息时/);assert.doesNotMatch(text,/必须询问|首次配置还要/);
   const skill=fs.readFileSync('skills/task-dispatch/SKILL.md','utf8');assert.doesNotMatch(skill,/必须先询问用户当前会话平台|attach\/wait|wake-bind\/park/);
+});
+
+test('compact connect retains next action and attention while full status stays compatible',async t=>{
+  const x=await fixture(t,()=>({verify:async b=>({thread:{id:b.threadId,cwd:x.workspace}})}));
+  const inputData=input(x.workspace,{compact:true});
+  const result=await request(x.root,inputData);
+  assert.equal(result.compact,true);
+  assert.equal(result.nextAction,'standby');
+  assert.equal(result.parked,true);
+  assert.equal(result.usage,undefined);
+  assert.equal(result.taskCount,0);
+  const full=await request(x.root,{...inputData,compact:false});
+  assert.ok(full.usage);
+  assert.deepEqual(full.tasks,[]);
+  assert.equal(full.compact,undefined);
 });
 
 test('parallel connects from the same session share credentials and verify only once',async t=>{
@@ -185,11 +201,12 @@ test('wait exclusion rejects connection before verification or registration',asy
 
 test('readiness reports protocol and authorization errors immediately without starting a replacement',async t=>{
   const http=require('node:http'),{start}=require('../runtime/wizard.cjs');
-  for(const [status,body,expected] of [[404,{error:'Not found'},/GET \/ready 返回 404/],[401,{error:'fixture unauthorized'},/fixture unauthorized/],[200,{ready:true,connectionProtocol:1},/接口版本不匹配/],[200,{ready:true,connectionProtocol:99},/接口版本不匹配/]]){
+  for(const [status,body,expected] of [[404,{error:'Not found'},/GET \/ready 返回 404/],[401,{error:'fixture unauthorized'},/fixture unauthorized/],[200,{ready:true,connectionProtocol:1},/接口版本不匹配/],[200,{ready:true,connectionProtocol:99},/接口版本不匹配/],
+    [200,{ready:true,connectionProtocol:2},/文件互斥协议/],[200,{ready:true,connectionProtocol:2,workProtocol:99},/文件互斥协议/]]){
     const x=directory(t),server=http.createServer((req,res)=>{assert.ok(req.url.startsWith('/ready'));res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(body));});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     atomic(path.join(x.root,'endpoint.json'),{pid:process.pid,port:server.address().port});fs.writeFileSync(path.join(x.root,'admin-token'),'a'.repeat(64));
-    try {await assert.rejects(start(x.root),expected);assert.equal(fs.existsSync(path.join(x.root,'startup.lock')),false);assert.equal(fs.existsSync(path.join(x.root,'service.log')),false);}
+    try {await assert.rejects(start(x.root,{connection:{workspace:x.workspace,role:'brain'}}),expected);assert.equal(fs.existsSync(path.join(x.root,'startup.lock')),false);assert.equal(fs.existsSync(path.join(x.root,'service.log')),false);}
     finally {server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
   }
 });
@@ -208,4 +225,37 @@ test('reconnecting a detached member preserves revoked credentials and reuses th
   const second=await run();assert.notEqual(second.credential,first.credential);assert.deepEqual(fs.readFileSync(first.credential),bytes);
   await assert.rejects(call(x.root,old,{action:'status'}),/Invalid desktop token/);
   assert.equal((await run()).credential,second.credential);
+});
+
+test('compact receipts retain recovery, outstanding stage and exhausted budget details',async t=>{
+  const x=await require('./stage-fixture.cjs').setup(t);
+  for (const id of ['A','B','C','D']) x.task(id);
+  x.store.change(s=>{
+    const p=s.projects.p;
+    p.tasks.A.state='accepted';
+    p.tasks.B.state='blocked';p.tasks.B.error='fixture';
+    p.tasks.C.scopeAlert={id:'s',message:'请核对',acknowledged:false};
+    p.tasks.D.maxAttempts=1;p.tasks.D.attempts=[{id:'d',contractRevision:1,role:'worker',settled:true}];
+    p.reviewStages={r:{id:'r',stageId:'group',state:'blocked',error:'需复核',members:[],reviewTaskIds:[]}};
+  });
+  const receipt=x.desktop.status(x.identities.brain,{compact:true});
+  assert.equal(receipt.taskCount,4);
+  assert.deepEqual(receipt.tasks.map(t=>t.id),['B','C','D']);
+  assert.equal(receipt.tasks.at(-1).budgetExhausted,true);
+  assert.equal(receipt.reviewStages.rounds[0].error,'需复核');
+});
+
+test('closing a service cancels a pending host verification without publishing a late binding',async t=>{
+  let finish,started;
+  const entered=new Promise(resolve=>{started=resolve;});
+  const x=await fixture(t,()=>({verify:b=>new Promise(resolve=>{
+    finish=()=>resolve({thread:{id:b.threadId,cwd:x.workspace}});started();
+  })}));
+  const direct=require('../runtime/core/connection.cjs').connect(x.service.admin.monitor.wake,input(x.workspace));
+  await entered;
+  await x.service.close();
+  finish();
+  await assert.rejects(direct,/stopping/);
+  assert.equal(Object.keys(x.service.store.state.projects).length,0);
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(x.service.store.file)).projects).length,0);
 });

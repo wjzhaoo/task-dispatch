@@ -9,7 +9,7 @@ const {ROLE_PROVIDERS, WAKE_PROVIDERS, continuationMode} = require('./platforms.
 // [AI-added] 2026-09-17 09:42
 const SCHEMA_VERSION = 1;
 const DISPATCH_CONTEXT = '本邀请显式使用 $task-dispatch，由 task-dispatch runtime/client 生成，仅用于进入既有协作流程；不要把接入操作当作新的功能或修复请求，不要启动 flow-entry、flow-feature 或 flow-fix，不要另建计划或再次等待用户输入 1。';
-const CONTINUATION_GUIDE = '在项目真实会话中直接执行邀请命令，服务核验真实 session 和 workspace，无需预先重复查询 status 或宿主会话。脚本只按接收端确认的 provider 固定选择 wake 或 wait，不探测其他平台；按返回 nextAction/nextInstruction 执行，缺项则补充真实信息，不能猜测或自行降级。空闲和提交后统一实际执行 resume --credential <本端凭据路径> --data <上述服务目录>，connect 已保存所选平台，resume 直接复用。工具超时至少 90 秒，已有等待进程就续等同一进程。job 继续处理。仅 wake 平台明确返回 parked:true 时可结束回合等待唤醒；wait 平台收到 idle:true 必须立即继续 resume，不等待用户再次提示；其他角色无需确认开始。Web 目标沿用用户在页面提交的开始授权，领取正式 job 后处理当前目标；仅保存的目标不得自行开始。其他项目须用户给大脑开始指令后执行 start-work --confirmed 和 plan。不得自行确认。大脑登记阶段后按回执继续，parked:true 即已待命。plan 只代表入队，dispatch.blocked 时必须报告原因。completed:true 才停止整个协作。';
+const WAKE_GUIDE = '以最外层 nextAction 为准。standby 且明确返回 parked:true 即已待命，结束本回合，不再 status、park 或 resume。收到 job 就处理，缺项只补缺项。';
 const SESSION_REQUIREMENTS = Object.freeze({
   dsh: '使用 DSH 宿主提供的真实 --session-id；通过本机 Remote API 验证，沿用会话模型。',
   codearts: '必须使用 CodeArts 宿主提供的当前真实 --session-id；通过独立 Hook bridge 核验，不使用 OpenCode 2.x 数据库或 CLI。',
@@ -23,15 +23,15 @@ const SESSION_REQUIREMENTS = Object.freeze({
 const ROLE_TEMPLATES = Object.freeze({
   worker: Object.freeze({
     operation: 'connect', title: '请使用 task-dispatch 接入执行端。',
-    roleGuide: '凭据自动生成，不借用其他窗口凭据。接替同一 worker 编号时必须为新会话生成新邀请，旧邀请不能复制到多个会话；新会话 connect 自动换绑，同会话重复 connect 幂等。若返回 handoverPending，等待旧端结算，不领取或重复执行；接入时已核验并保存真实会话；执行 resume 等待安全交接，成功后自动待命或领取任务，无需再次 connect。接入后按脚本回执领取正式任务，实际实现后 submit，按回执继续。不得自审。'
+    roleGuide: '仅处理本执行员的正式任务，不得自审。换人使用新邀请，不复用旧凭据。'
   }),
   reviewer: Object.freeze({
     operation: 'connect', title: '请作为独立小脑审核员接入 task-dispatch。',
-    roleGuide: '使用独立凭据。若已有离线旧审核员，核对状态后用 rebind --role reviewer 接替，不借用旧凭据。通过 resume/claim 领取初审，只读审核候选，按返回协议 submit。pass 交大脑终审，needs_fix 返修。heartbeat/progress 只用于可选进度展示，不续约或释放所有权；空闲统一调用 resume。不得实现代码或自行派单。'
+    roleGuide: '仅独立初审，只读检查候选。替换已有会话须核实后改绑。'
   }),
   brain: Object.freeze({
     operation: 'rebind', title: '请接替 task-dispatch 大脑。',
-    roleGuide: '凭据由服务创建，等待旧端在途审核结算后自动换绑；不要重复审核或修改业务代码。若旧 brain 已永久不可用，必须先让用户明确确认旧会话及其后台任务均已停止，之后才可在 rebind 命令追加 --recover --confirmed-stopped；该模式会撤销旧凭据并接管原 brain attempt，禁止模型自行确认。接入后按返回的正式 job 或 nextAction 继续原任务及计划，无需额外 status；大脑只负责规划、派发和审核，缺执行员时输出相应邀请。接入后按脚本回执执行 resume，不复用旧会话唤醒。'
+    roleGuide: '凭据由服务创建，等待旧端在途审核结算后自动换绑；不要重复审核或修改业务代码。若旧 brain 已永久不可用，必须先让用户明确确认旧会话及其后台任务均已停止，之后才可在 rebind 命令追加 --recover --confirmed-stopped；该模式会撤销旧凭据并接管原 brain attempt，禁止模型自行确认。大脑负责规划、派发和审核。setup-peers 时只补缺席成员。'
   })
 });
 
@@ -64,8 +64,17 @@ function requireText(name, value) {
 }
 
 // [AI-added] 2026-09-17 09:42
-function buildCommand({operation, role, workerId, capability, dataRoot}) {
-  return `${operation} --provider <当前真实平台> --role ${role}${role === 'worker' ? ` --worker-id ${workerId}${capability ? ` --capability ${capability}` : ''}` : ''} --data "${dataRoot}"`;
+function locations(workspace, dataRoot) {
+  return `--workspace ${quotePath(path.resolve(workspace))} --data ${quotePath(path.resolve(dataRoot))}`;
+}
+
+function buildCommand({operation, role, workerId, capability, dataRoot, workspace}) {
+  if (role === 'worker') {
+    const validate = require('./bindings.cjs').workerId;
+    validate(workerId);
+    if (capability) validate(capability);
+  }
+  return `${operation} --provider <当前真实平台> --role ${role}${role === 'worker' ? ` --worker-id ${workerId}${capability ? ` --capability ${capability}` : ''}` : ''} ${locations(workspace,dataRoot)} --compact`;
 }
 
 // [AI-added] 2026-09-17 09:42
@@ -76,11 +85,14 @@ function buildInvitation({role, workspace, dataRoot, clientPath, referencePath, 
   if (role === 'worker') requireText('workerId', workerId);
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(invitationId)) throw Error('Invitation invitationId must be a UUID v4');
   const options = providerChoices(role), operation = template.operation;
-  const commandTemplate = buildCommand({operation, role, workerId, capability, dataRoot})+` --invitation-id ${invitationId}`;
-  const handshake = `本次邀请标识：[TASK-DISPATCH-INVITE:${invitationId}]。若接收端确认自己是 Qoder，connect/rebind 使用命令中的 --invitation-id ${invitationId}，无需手工查找 --session-id；其他平台不得用该标识推断会话。`;
-  const platformGuide = `平台确认只由本邀请接收端完成；发送邀请的大脑不得代问、代选或猜测。接收端复用用户已经明确指定的真实平台，不重复询问；仅缺少平台信息时，询问用户并从 ${options.join(' / ')} 中选择。确认后将命令中的 <当前真实平台> 替换为真实 provider；用户未选择或平台信息缺失时停止连接，不能使用 auto 或静默降级。Codex 显式选择后可读取 CODEX_THREAD_ID，Antigravity 显式选择后读取 ANTIGRAVITY_CONVERSATION_ID；MiMo、CodeArts、OpenCode、DSH 等 wake 平台必须使用宿主提供的真实 --session-id；Qoder 可按本邀请的一次性标识连接。不要读取或输出连接令牌、完整会话列表、进程环境或数据库。`;
-  const identityGuide = role === 'worker' ? `worker 编号：${workerId}。${capability ? `本执行员要求能力 ${capability}，先核实当前模型配置符合用户要求；不符合则不要声明该能力并说明缺项。` : ''}` : '';
-  const text = `${DISPATCH_CONTEXT} ${handshake} ${template.title}项目目录：${workspace}；客户端：${path.resolve(clientPath)}；服务目录：${dataRoot}。${identityGuide}在该项目目录直接执行 ${commandTemplate}；协议或缺项说明见 ${path.resolve(referencePath)}。${platformGuide}${template.roleGuide}${CONTINUATION_GUIDE}\nwait 平台续等规则：${WAIT_GUIDE}`;
+  const commandTemplate = buildCommand({operation, role, workerId, capability, dataRoot, workspace})+` --invitation-id ${invitationId}`;
+  const platformGuide = `发送邀请的大脑不得代问或猜测平台。接收端将 <当前真实平台> 替换为已确认的 provider，不重复询问，仅缺少平台信息时询问（${options.join(' / ')}）。Codex 和 Antigravity 自动读取当前会话，Qoder 使用本邀请握手，其他 wake 平台补充宿主真实 --session-id。禁止猜测身份或展示令牌。`;
+  const check = capability ? `核对本端符合 ${capability} 能力，不符则停止。` : '';
+  const text = [`[TASK-DISPATCH-INVITE:${invitationId}] ${DISPATCH_CONTEXT}`, template.title + check + platformGuide,
+    `node ${quotePath(path.resolve(clientPath))} ${commandTemplate}`, template.roleGuide,
+    'handoverPending 时用本端凭据 resume 等待安全交接。' + WAKE_GUIDE,
+    ...(role === 'worker' ? ['仅等待型平台适用。' + WAIT_GUIDE] : []),
+    `仅在缺项或失败时查阅 ${path.resolve(referencePath)}。`].join('\n');
   return {
     schemaVersion: SCHEMA_VERSION, invitationId, role, operation,
     workspace: path.resolve(workspace), client: path.resolve(clientPath), data: path.resolve(dataRoot), reference: path.resolve(referencePath),
@@ -138,18 +150,27 @@ function buildRebindInvitation({ role, workspace, dataRoot, clientPath, referenc
 
 // [AI-added] 2026-09-17 09:42
 // [AI-added] 2026-09-17 11:46
+function joinPlatforms(role) {
+  return [...rebindPlatformOrder(role), 'any'].map(provider=>({provider,label:rebindPlatformSpec(provider).label}));
+}
 function buildJoinInvitation(options) {
   const base = buildInvitation(options);
   const platforms = [...rebindPlatformOrder(options.role), 'any'].map(provider => {
     const spec = rebindPlatformSpec(provider);
     const session = spec.sessionIdRequired ? ' --session-id <当前真实会话 ID>' : '';
     const handshake = ['qoder','wait','any'].includes(provider) ? ` --invitation-id ${base.invitationId}` : '';
-    const commandTemplate = `connect --provider ${spec.flag}${session} --role ${base.role}${base.role === 'worker' ? ` --worker-id ${base.workerId}${base.capability ? ` --capability ${base.capability}` : ''}` : ''}${handshake} --join-invitation ${base.invitationId} --workspace ${quotePath(base.workspace)} --data ${quotePath(base.data)}`;
+    const commandTemplate = `connect --provider ${spec.flag}${session} --role ${base.role}${base.role === 'worker' ? ` --worker-id ${base.workerId}${base.capability ? ` --capability ${base.capability}` : ''}` : ''}${handshake} --join-invitation ${base.invitationId} ${locations(base.workspace,base.data)} --compact`;
     const command = `node ${quotePath(base.client)} ${commandTemplate}`;
-    const text = `[TASK-DISPATCH-INVITE:${base.invitationId}] 使用 $task-dispatch 加入 Web 管理端的项目「${options.title || ''}」。角色：${base.role}${base.workerId ? ' / ' + base.workerId : ''}${base.capability ? '，能力要求：' + base.capability : ''}。${options.responsibilities ? '职责：' + options.responsibilities + '。' : ''}\n项目：${base.workspace}\n平台：${spec.label}。先确认本会话真实平台；用户已明确指定时直接复用，不重复提问，不猜测平台或会话 ID。${spec.hint}不能借用其他会话凭据。\n在该项目的真实会话中执行：\n${command}\n接入阶段只处理本角色配置。服务自动保存独立凭据并配置续接；${provider === 'wait' ? WAIT_GUIDE : provider === 'any' && base.role === 'worker' ? '若实际为 wait 平台：' + WAIT_GUIDE + '若实际为 wake 平台，仅在返回 parked:true 时结束回合。' : '明确返回 parked:true 才结束本回合等待唤醒，无需额外 status 或 park。返回 job 就处理；nextAction 提示缺项时仅补缺项。'}大脑读取返回的 brief 和 staffing；所有邀请已由 Web 管理端提供，无需再次 staff 或生成其他角色邀请。创建目标和成员接入都不代表开始授权。所有成员就绪后，等待用户在 Web 点击「开始」并确认；已明确加入队列的目标轮到时执行，不重复索要已有授权。按正式 job 的 goalId 与 brief 处理当前目标，完成全部验收后由大脑执行 finish-goal --goal <goalId> --summary <验收摘要> 并按回执继续，空队列保留待命，不自行结束整个项目。接到正式 job 后按协议处理并 submit，按回执继续；completed:true 才结束协作。此提示词只用于未绑定成员，换人请使用管理端改绑邀请。`;
+    const assignment = base.role === 'worker' ? `worker / ${base.workerId}，${base.capability || 'general'}` : base.role;
+    const receipt = provider === 'wait' ? WAIT_GUIDE : WAKE_GUIDE +
+      (provider === 'any' && base.role === 'worker' ? '\n若为等待型平台，' + WAIT_GUIDE : '');
+    const text = [`[TASK-DISPATCH-INVITE:${base.invitationId}] 使用 $task-dispatch 加入 Web 项目「${options.title || ''}」。角色：${assignment}。${options.responsibilities || ''}`,
+      `平台：${spec.label}。复用接收端已确认的平台，不重复询问。缺失时核实，不猜测身份、不借用凭据。${spec.hint}`,
+      command, receipt, (base.role === 'brain' ? '读取 brief 与 staffing，Web 已配置成员，不重复 staff 或发邀请。' : '') +
+      '首次接入不授权开工，等待 Web 确认开始。换人须使用改绑邀请。'].join('\n');
     return { provider, label: spec.label, sessionIdRequired: spec.sessionIdRequired, sessionHint: spec.hint, commandTemplate, text };
   });
   const chosen = platforms.at(-1);
   return { ...base, operation: 'connect', kind: 'join', platforms, provider: chosen.provider, commandTemplate: chosen.commandTemplate, text: chosen.text };
 }
-module.exports = {SCHEMA_VERSION, SESSION_REQUIREMENTS, providerChoices, buildInvitation, buildRebindInvitation, buildJoinInvitation};
+module.exports = {joinPlatforms, SCHEMA_VERSION, SESSION_REQUIREMENTS, providerChoices, buildInvitation, buildRebindInvitation, buildJoinInvitation};
