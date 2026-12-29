@@ -13,6 +13,43 @@ test('whole-project totals remain independent of search and completed-task filte
  assert.deepEqual(b.counts,{total:4,accepted:1,resolved:1,complete:2,brain:0,attention:1});
  assert.deepEqual(b.tasks.filter(t=>matchesTask(t,b,{filter:'active',query:'D'})).map(t=>t.id),['D']);assert.equal(b.counts.total,4);
 });
+test('project and active goal completion stay independent of task filters and preliminary passes', async()=>{
+ const {buildBoard,matchesTask,completionPercent}=await modulePromise;
+ const tasks=Array.from({length:12},(_,i)=>task('t'+i,[],{goalId:i<8?'past':'now',
+  state:i===0?'resolved':i<9?'accepted':i===9?'review_ready':'ready',stageHeld:i===9}));
+ const project={tasks,activeGoalId:'now',goals:{past:{id:'past',title:'历史目标',state:'completed'},now:{id:'now',title:'本次导出',state:'active'}}};
+ const snapshot=()=>({...project,...require('../runtime/core/goals.cjs').summary(project)});
+ const view=snapshot(),board=buildBoard(view);
+ assert.equal(tasks.filter(t=>matchesTask(t,board,{goal:'past'})).length,8);
+ const {overall,goal}=board.progress;
+ assert.deepEqual(overall,{total:12,complete:9,held:1});
+ assert.deepEqual(goal,{title:'本次导出',total:4,complete:1,held:1});
+ assert.equal(completionPercent(overall.complete,overall.total),75);
+ assert.equal(completionPercent(goal.complete,goal.total),25);
+ // A repair adds to the denominator. Full acceptance still needs a separate goal closeout.
+ tasks.push(task('fix',[],{goalId:'now'}));
+ const get=()=>buildBoard(snapshot()).progress;
+ assert.equal(get().goal.total,5);assert.equal(get().overall.total,13);
+ for(const t of tasks.slice(9))t.state='accepted';
+ assert.equal(get().goal.status,'待收尾');
+ assert.equal(get().overall.held,0);
+ project.goals.now.state='blocked';assert.equal(get().goal.status,'已阻塞');
+ project.activeGoalId=null;assert.equal(get().goal,null);
+ project.goals.next={id:'next',state:'active',title:'新目标'};
+ project.activeGoalId='next';
+ assert.deepEqual(get().goal,{title:'新目标',total:0,complete:0,held:0});
+});
+
+test('only a nonempty fully completed scope can show 100 percent',async()=>{
+ const {completionPercent,buildBoard}=await modulePromise;
+ assert.equal(completionPercent(0,0),null);
+ assert.equal(completionPercent(0,3),0);
+ assert.equal(completionPercent(2,3),67);
+ assert.equal(completionPercent(199,200),99);
+ assert.equal(completionPercent(200,200),100);
+ assert.deepEqual(buildBoard().progress,{overall:{total:0,complete:0,held:0},goal:null});
+});
+
 test('repair round retains original task review badges and shows cumulative membership',async()=>{
  const {buildBoard}=await modulePromise,p={tasks:[task('A',[],{stageId:'login',stageHeld:true}),task('F',[],{stageId:'login'})],reviewStages:{rounds:[round('r1','login',['A'],{state:'completed',verdict:'needs_fix'}),round('r2','login',['A','F'],{state:'reviewing',members:[{taskId:'F'}]})]}};
  const b=buildBoard(p);assert.equal(b.counts.brain,2);assert.deepEqual([...b.stages[0].taskIds],['A','F']);assert.equal(b.reviews.get('A').text,'大脑终审中');assert.equal(b.reviews.get('F').text,'大脑终审中');
@@ -60,4 +97,41 @@ test('stage work covers the current round and brain activities belong to the cur
 test('stage and brain filters include originals awaiting repair, but exclude drafts and completed stages',async()=>{
  const {buildBoard,matchesTask}=await modulePromise,b=buildBoard({tasks:[task('A',[],{stageId:'s'}),task('B'),task('C',[],{stageId:'done',state:'accepted'})],reviewStages:{rounds:[round('r1','s',['A'],{state:'completed',verdict:'needs_fix'}),round('r2','done',['C'],{state:'completed',verdict:'pass'})]}});
  assert.equal(b.reviews.get('A').key,'repair');assert.deepEqual(b.tasks.filter(t=>matchesTask(t,b,{filter:'brain'})).map(t=>t.id),['A']);assert.equal(matchesTask(b.tasks[0],b,{stage:'done'}),false);
+});
+
+test('wall time spans retries and waits, ending at acceptance or replacement',async()=>{
+ const {taskSpan,formatElapsed}=await modulePromise;
+ const start='2026-12-28T10:00:00Z',end='2026-12-29T11:02:03Z',v=task('T');
+ assert.equal(taskSpan(v).pending,true);
+ v.attempts.push({startedAt:start,settled:true},{startedAt:'2026-12-28T10:05:00Z'});
+ for(const state of ['running','review_ready','reviewing','blocked','uncertain','ready']){
+  assert.deepEqual(taskSpan({...v,state}),{start,end:null,live:true,pending:false});
+ }
+ v.state='accepted';
+ assert.equal(taskSpan(v).live,false);
+ assert.equal(formatElapsed(Date.parse(taskSpan(v).end)-Date.parse(start)),'—');
+ v.completedAt=end;
+ assert.equal(formatElapsed(Date.parse(taskSpan(v).end)-Date.parse(start)),'25:02:03');
+ v.state='resolved';delete v.completedAt;v.resolution={resolvedAt:end};
+ assert.deepEqual(taskSpan(v),{start,end,live:false,pending:false});
+ assert.equal(formatElapsed(-1),'—');assert.equal(formatElapsed(999),'00:00:00');
+});
+
+test('progress follows the current attempt without carrying reports across retries and reviews',async()=>{
+ const {taskProgress}=await modulePromise;
+ const v=task('T',[],{state:'running',attempts:[{role:'worker',claimedBy:'w',progress:{stage:'testing',summary:'运行用例'}}]});
+ assert.equal(taskProgress(v).text,'测试中 · 运行用例');
+ v.attempts[0].settled=true;v.state='review_ready';
+ assert.equal(taskProgress(v).phase,1);assert.equal(taskProgress(v).report,null);
+ v.state='reviewing';v.attempts.push({role:'reviewer'});
+ assert.equal(taskProgress(v).text,'待小脑领取');
+ v.attempts[1].claimedBy='r';
+ assert.equal(taskProgress(v).text,'已领取，暂无进度上报');
+ v.attempts[1].settled=true;v.state='ready';
+ assert.equal(taskProgress(v).text,'等待再次执行');
+ v.stageHeld=true;
+ const final=taskProgress(v,{key:'reviewing',text:'大脑终审中'});
+ assert.equal(final.phase,2);assert.equal(final.text,'大脑终审中');
+ v.state='accepted';
+ assert.equal(taskProgress(v).text,'已验收');
 });

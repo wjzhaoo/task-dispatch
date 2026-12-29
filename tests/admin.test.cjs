@@ -353,6 +353,10 @@ test('complete worker-reviewer-brain lifecycle is correlated in monitoring and c
   await call('brain',{action:'closeout',planningId:planning.planningId,outcome:'blocked',summary:'隔离验收结束',planEvidence:'test assertions',reason:'不登记额外任务'});
   await call('brain',{action:'finish-project'});
   const p=f.s.monitor.snapshot().projects[0];assert.equal(p.tasks[0].state,'accepted');assert.ok(p.completedAt);
+  const final=p.reviewStages.rounds[0].attempt;
+  assert.ok(Date.parse(final.startedAt)<=Date.parse(final.settledAt));
+  assert.equal(p.tasks[0].completedAt,final.settledAt);
+  assert.equal(p.tasks[0].attempts.at(-1).progress.stage,'testing');
   for(const id of ids){const transitions=f.s.monitor.recent.filter(e=>e.attemptId===id&&e.type==='attempt_state').map(e=>e.status);assert.ok(transitions.includes('claimed'));assert.ok(transitions.includes('settled'));}
   assert.ok(f.s.monitor.recent.some(e=>e.type==='planning_resolved'));
 });

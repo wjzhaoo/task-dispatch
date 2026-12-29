@@ -22,7 +22,7 @@ function persistedProject(p, service, state={projects:{[p.id]:p},events:[]}) {
       wakeEnabled: !!b.wake, armed: !!b.armed, armedAt: b.armedAt || null, contact: null, observation: null, communication: 'unknown', observationStale: true,
       handoverPending: !!p.handovers?.[key], rebindInvitation:rebindInvitation?pick(rebindInvitation,['id','status','expiresAt','clientId','recover']):null, active };
   });
-  const tasks = Object.values(p.tasks || {}).map(t => ({ ...pick(t, ['id','title','state','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld']), dependsOn: t.dependsOn || [],
+  const tasks = Object.values(p.tasks || {}).map(t => ({ ...pick(t, ['id','title','state','completedAt','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld']), dependsOn: t.dependsOn || [],
     supersedes:t.supersedes||[],resolution:t.resolution||null,attention:t.attention?pick(t.attention,['id','message','kind','createdAt','acknowledged']):null,
     budgetExhausted: attempts.exhausted(t), waitingForWorker: t.state === 'ready' && !matches(p, t), attempts: (t.attempts || []).map(a => ({ ...pick(a, ['id','role','workerId','provider','model','startedAt','claimedAt','settled','claimedBy']), settledAt: a.settledAt,
       progress: pick(a.progress, ['at','stage','summary']), wakeNotice: pick(a.wakeNotice, ['status','at','error','marker']), usage: a.usage || a.observedUsage || null,

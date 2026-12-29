@@ -33,7 +33,7 @@ function currentWork(project, tasks, rounds) {
       const label = ({ blocked:'终审受阻', preparing:'准备终审', unclaimed:'待领取', running:'执行中', reviewing:'初审中', final:'终审中' })[phase];
       const ids = round ? (round.reviewTaskIds || round.members.map(m => m.taskId)).filter(id => tasks.get(id)?.stageId === round.stageId)
         : task ? [task.id] : [];
-      items.push({ connection:c, phase, label, claimed, taskIds:ids, stageId:round?.stageId,
+      items.push({ connection:c, phase, label, claimed, taskIds:ids, stageId:round?.stageId, stageAttempt:round?.attempt,
         subject:round ? `${round.stageId} · ${round.milestone || round.id}` : task ? `${task.id} · ${task.title}` : active.taskId });
     }
     if (c.role !== 'brain') continue;
@@ -89,11 +89,80 @@ export function buildBoard(project = {}) {
   const layers = [];
   for (const task of tasks) if (!indegree.get(task.id)) (layers[rank.get(task.id)] ||= []).push(task.id);
   const reviews = new Map(tasks.map(t => [t.id, reviewStatus(stages.get(t.stageId)?.latest)]));
-  return { tasks, byId, stages:[...stages.values()], edges, missing, unresolved, layers, reviews, work, workByTask, inFlight,
-    counts:{ total:tasks.length, accepted:tasks.filter(t => t.state === 'accepted').length,
-      resolved:tasks.filter(t => t.state === 'resolved').length, complete:tasks.filter(terminal).length,
-      brain:tasks.filter(t => !terminal(t) && stages.has(t.stageId)).length,
-      attention:tasks.filter(t => ['blocked','uncertain'].includes(t.state)).length } };
+  const { counts, progress } = summarizeTasks(project, tasks, stages);
+  return { tasks, byId, stages:[...stages.values()], edges, missing, unresolved, layers, reviews, work, workByTask, inFlight, counts, progress };
+}
+
+// Both tabs use the same unfiltered snapshot. An initial review alone never
+// earns completion credit. Catalog cards have totals but no per-task records.
+export function completionPercent(complete, total) {
+  if (!total) return null;
+  return complete === total ? 100 : Math.min(99, Math.round(complete * 100 / total));
+}
+
+function summarizeTasks(project, tasks, stages) {
+  const counts = { total:tasks.length, accepted:0, resolved:0, complete:0, brain:0, attention:0 };
+  const current = project.goals?.find(g => g.id === project.activeGoalId);
+  const goal = current ? { title:current.title, total:current.taskCount, complete:current.completedTaskCount, held:0 } : null;
+  let held = 0;
+  for (const task of tasks) {
+    if (terminal(task)) {
+      counts[task.state]++;
+      counts.complete++;
+      continue;
+    }
+    if (stages.has(task.stageId)) counts.brain++;
+    if (task.state === 'blocked' || task.state === 'uncertain') counts.attention++;
+    if (task.stageHeld) {
+      held++;
+      if (goal && task.goalId === current.id) goal.held++;
+    }
+  }
+  const overall = { total:counts.total, complete:counts.complete, held };
+  if (goal) {
+    if (current.state === 'blocked') goal.status = '已阻塞';
+    else if (project.paused) goal.status = '已暂停';
+    else if (goal.total && goal.complete === goal.total) goal.status = '待收尾';
+  }
+  return { counts, progress:{ overall, goal } };
+}
+
+export function progressMeter(label, data) {
+  const panel = el('div', undefined, 'completion-meter');
+  const top = el('div', undefined, 'completion-top');
+  top.append(el('strong', label));
+  if (data?.title) {
+    const title = el('span', data.title, 'completion-name');
+    title.title = data.title;
+    top.append(title);
+  }
+  panel.append(top);
+  if (data?.status) top.append(el('span', data.status, 'completion-status'));
+  if (!data?.total) {
+    panel.append(el('span', data ? '暂无任务' : '暂无当前目标', 'completion-empty'));
+    return panel;
+  }
+  const { complete, total, held } = data;
+  const percent = completionPercent(complete, total) + '%';
+  const count = `已完成 ${complete} / ${total} 项`;
+  top.append(el('b', percent, 'completion-percent'));
+  const bar = el('progress');
+  bar.max = total;
+  bar.value = complete;
+  bar.setAttribute('aria-label', label);
+  bar.setAttribute('aria-valuetext', percent + '，' + count);
+  const note = el('div', undefined, 'completion-counts');
+  note.append(el('span', count));
+  if (held) note.append(el('span', `初审通过，待终审 ${held} 项`, 'completion-held'));
+  panel.append(bar, note);
+  return panel;
+}
+
+export function renderProgress(root, { overall, goal }) {
+  const signature = JSON.stringify([overall, goal]);
+  if (root.dataset.signature === signature) return;
+  root.dataset.signature = signature;
+  root.replaceChildren(progressMeter('项目总进度', overall), progressMeter('当前目标进度', goal));
 }
 
 export function matchesTask(task, board, options = {}) {
@@ -111,7 +180,7 @@ export const boardMarkup = `
   <input id="task-search" type="search" placeholder="搜索任务、编号或执行员" aria-label="搜索任务">
   <select id="task-goal" aria-label="筛选目标"><option value="">全部目标</option></select>
   <select id="task-stage" aria-label="筛选阶段"><option value="">全部阶段</option></select>
-  <select id="task-filter" aria-label="任务显示范围"><option value="all">全部任务</option><option value="inflight">在途任务</option><option value="active">未完成任务</option><option value="brain">待大脑终审</option><option value="attention">阻塞与异常</option></select>
+  <select id="task-filter" aria-label="任务显示范围"><option value="all">全部任务</option><option value="inflight">在途任务</option><option value="active">未完成任务</option><option value="brain">阶段内未验收</option><option value="attention">阻塞与异常</option></select>
   <button type="button" id="task-clear">清除筛选</button></div>
   <p class="board-help" id="board-help">箭头表示前置任务 → 后续任务。同层无前后依赖，可并行规划；当前项目仍串行执行。</p>
   <div id="board-selection" class="board-help"></div><div id="board-warning" role="status"></div><div id="tasks"></div><div id="task-detail" class="detail-inline" hidden></div></section>`;
@@ -130,6 +199,82 @@ export function taskStatus(task, work) {
   }
   return { key:task.state, text:stateLabels[task.state] || task.state || '未知' };
 }
+const progressLabels = { reading:'阅读中', implementing:'实现中', testing:'测试中', 'preparing-report':'整理报告', blocked:'遇到阻塞' };
+export function reportText(report) {
+  return [progressLabels[report?.stage] || report?.stage, report?.summary].filter(Boolean).join(' · ');
+}
+
+// Wall time includes queueing between attempts and waiting for the shared final review.
+// A finished task with missing timestamps must never keep accumulating time.
+export function taskSpan(task) {
+  const start = task.attempts?.[0]?.startedAt;
+  const end = task.state === 'resolved' ? task.resolution?.resolvedAt : task.completedAt;
+  const pending = !terminal(task) && task.state === 'ready' && !task.attempts?.length;
+  return { start, end:terminal(task) ? end : null, live:!terminal(task) && !pending, pending };
+}
+
+export function formatElapsed(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const s = Math.floor(ms / 1000);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+export function elapsedNode({start, end, live, pending}, now = Date.now()) {
+  const from = Date.parse(start);
+  const value = el('span', pending ? '未开始' : formatElapsed((live ? now : Date.parse(end)) - from), 'task-elapsed');
+  if (live && Number.isFinite(from)) value.dataset.liveStart = String(from);
+  return value;
+}
+
+export function tickElapsed(root, now) {
+  for (const clock of root.querySelectorAll('[data-live-start]')) {
+    const text = formatElapsed(now - Number(clock.dataset.liveStart));
+    if (clock.textContent !== text) clock.firstChild.data = text;
+  }
+}
+
+export function taskProgress(task, review, work) {
+  const last = task.attempts?.at(-1);
+  const active = last && !last.settled && ['running','reviewing'].includes(task.state);
+  const phase = terminal(task) ? null : task.stageHeld ? 2
+    : ['reviewing','review_ready'].includes(task.state) ? 1
+    : ['blocked','uncertain'].includes(task.state) && last?.role === 'reviewer' ? 1 : 0;
+  const report = active && last.progress?.stage ? last.progress : null;
+  let text = taskStatus(task, work).text;
+  if (terminal(task)) return { phase, text, report };
+  if (task.stageHeld) text = review?.key === 'collecting' ? '等待同阶段任务完成' : review?.text || '等待阶段终审';
+  else if (active && report) text = reportText(report);
+  else if (active && (last.claimedAt || last.claimedBy)) text = '已领取，暂无进度上报';
+  else if (active) text = task.state === 'reviewing' ? '待小脑领取' : '待执行员领取';
+  else if (task.state === 'ready' && task.attempts?.length) text = '等待再次执行';
+  else if (task.state === 'blocked' || task.state === 'uncertain') text = [text, task.error].filter(Boolean).join(' · ');
+  return { phase, text, report };
+}
+
+function progressPanel(task, review, work, now) {
+  const { phase, text } = taskProgress(task, review, work);
+  const panel = el('div', undefined, 'task-progress');
+  const row = el('div', undefined, 'task-timing');
+  const duration = el('span', '历时 ');
+  duration.append(elapsedNode(taskSpan(task), now));
+  duration.title = '从首次派发到验收或解决，含等待、暂停和返修。缺少时间记录时显示横线。';
+  row.append(duration);
+  if (task.state !== 'resolved') {
+    const steps = el('span', undefined, 'task-steps');
+    for (const [i, name] of ['执行','初审','终审'].entries()) {
+      const done = task.state === 'accepted' || i < phase;
+      const step = el('span', name, done ? 'is-done' : '');
+      if (i === phase) step.setAttribute('aria-current', 'step');
+      steps.append(step);
+    }
+    row.append(steps);
+  }
+  const note = el('span', text, 'task-progress-note');
+  note.title = text;
+  panel.append(row, note);
+  return panel;
+}
+
 function button(text, action, cls) { const b = el('button', text, cls); b.type = 'button'; b.onclick = action; return b; }
 
 export function renderBoard(root, project, options, actions, board = buildBoard(project)) {
@@ -147,11 +292,9 @@ export function renderBoard(root, project, options, actions, board = buildBoard(
   stageSelect.value = board.stages.some(s => s.id === savedStage) ? savedStage : '';
   options = { ...options, stage:stageSelect.value };
   const summary = get('board-summary'); summary.replaceChildren();
-  for (const [title, value, note] of [['全部任务', counts.total, '包含原任务、补修及未登记草案'], ['已验收', counts.accepted, `另有 ${counts.resolved} 项由后续任务解决`], ['待大脑终审', counts.brain, '已纳入阶段、尚未最终验收'], ['阻塞与异常', counts.attention, '需要处置后继续推进']]) {
+  for (const [title, value, note] of [['全部任务', counts.total, '包含原任务、补修及未登记草案'], ['已验收', counts.accepted, `另有 ${counts.resolved} 项由后续任务解决`], ['阶段内未验收', counts.brain, '包含待执行、初审和终审中的任务'], ['阻塞与异常', counts.attention, '需要处置后继续推进']]) {
     const item = el('div', undefined, 'board-metric'); item.append(el('span', title), el('strong', value), el('small', note)); summary.append(item);
   }
-  const progress = el('div', undefined, 'board-progress'), bar = el('progress'); bar.max = counts.total || 1; bar.value = counts.complete; bar.setAttribute('aria-label', '全部任务完成进度');
-  progress.append(el('span', `整体完成 ${counts.complete} / ${counts.total}`), bar, el('span', `${counts.total ? Math.round(counts.complete / counts.total * 100) : 0}%`)); summary.append(progress);
   const stages = get('board-stages'); stages.replaceChildren();
   for (const group of board.stages) {
     const r = group.latest, status = reviewStatus(r), item = el('article', undefined, 'board-stage');
@@ -193,6 +336,7 @@ export function renderBoard(root, project, options, actions, board = buildBoard(
     const badges = el('div', undefined, 'board-task-badges'); badges.append(pill(status.text, statusTone(status.key)), reviewPill(review)); item.append(badges);
     const meta = current ? `${current.label} · ${endpointName(current.connection)}` : `${task.stageId || '未登记阶段'} · 执行员 ${task.currentWorkerId || 'default'}`;
     const owner = el('small', meta, 'board-task-meta' + (current ? ' work-owner' : '')); owner.title = meta; item.append(owner);
+    item.append(progressPanel(task, review, current, options.now));
     if (graph) { const deps = el('small', '前置：' + ((task.dependsOn || []).join('、') || '无'), 'board-task-meta'); deps.title = deps.textContent; item.append(deps); }
     if (!graph) {
       const deps = el('div', undefined, 'board-dependencies'); deps.append(el('span', '前置：'));
@@ -208,18 +352,19 @@ export function renderBoard(root, project, options, actions, board = buildBoard(
   if (options.view === 'list') for (const t of board.tasks) { if (matching.has(t.id)) container.append(card(t.id, false)); }
   else {
     const layers = [...board.layers]; if (board.unresolved.length) layers.push(board.unresolved);
-    const width = layers.length * 316 + 32, height = Math.max(...layers.map(l => l.length), 1) * 190 + 64;
+    const cardHeight = 222, pitch = cardHeight + 24;
+    const width = layers.length * 316 + 32, height = Math.max(...layers.map(l => l.length), 1) * pitch + 64;
     const canvas = el('div', undefined, 'board-canvas'); canvas.style.width = width + 'px'; canvas.style.height = height + 'px';
     const positions = new Map();
     layers.forEach((ids, col) => {
       const unresolved = col === layers.length - 1 && board.unresolved.length;
       const label = el('div', (unresolved ? '依赖异常' : `依赖层 ${col + 1}`) + ` · ${ids.length} 项` + (ids.length > 1 && !unresolved ? ' · 可并行规划' : ''), 'board-layer'); label.style.left = 24 + col * 316 + 'px'; canvas.append(label);
-      ids.forEach((id, row) => { const x = 24 + col * 316, y = 52 + row * 190, item = card(id, true); item.style.left = x + 'px'; item.style.top = y + 'px'; positions.set(id, { x, y }); canvas.append(item); });
+      ids.forEach((id, row) => { const x = 24 + col * 316, y = 52 + row * pitch, item = card(id, true); item.style.height = cardHeight + 'px'; item.style.left = x + 'px'; item.style.top = y + 'px'; positions.set(id, { x, y }); canvas.append(item); });
     });
     const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'); svg.setAttribute('width', width); svg.setAttribute('height', height); svg.setAttribute('aria-hidden', 'true');
     for (const edge of board.edges) {
       const from = positions.get(edge.from), to = positions.get(edge.to); if (!from || !to) continue;
-      const x1 = from.x + 264, y1 = from.y + 78, x2 = to.x - 4, y2 = to.y + 78;
+      const x1 = from.x + 264, y1 = from.y + cardHeight / 2, x2 = to.x - 4, y2 = to.y + cardHeight / 2;
       const path = document.createElementNS(ns, 'path'), tip = document.createElementNS(ns, 'path');
       path.setAttribute('d', `M ${x1} ${y1} C ${x1 + 28} ${y1}, ${x2 - 28} ${y2}, ${x2} ${y2}`);
       tip.setAttribute('d', `M ${x2 - 6} ${y2 - 4} L ${x2} ${y2} L ${x2 - 6} ${y2 + 4}`);

@@ -10,6 +10,65 @@ const registry=require('../runtime/core/service-registry.cjs');
 const {create}=require('../runtime/core/project-setup.cjs');
 const {serve}=require('../runtime/server.cjs');
 
+// The fixture uses the regular project snapshot and stream, without dispatching work.
+async function checkCompletion(page,service,projectId,sampleTasks) {
+  const summary=page.locator('#completion-summary');
+  const percentages=summary.locator('.completion-percent');
+  const update=async change=>{
+    service.store.change(state=>change(state.projects[projectId]));
+    await page.waitForFunction(rev=>document.querySelector('#revision').textContent.startsWith('revision '+rev+' '),
+      service.store.state.revision);
+  };
+  const checkRatio=async(project,goal)=>{
+    assert.deepEqual(await percentages.allTextContents(),[project,goal]);
+    assert.deepEqual(await summary.locator('progress').evaluateAll(elements=>elements.map(el=>el.getAttribute('aria-label'))),
+      ['项目总进度','当前目标进度']);
+  };
+  assert.equal(await summary.isVisible(),false);
+  await page.locator('[data-tab="overview"]').click();
+  await summary.getByText('暂无当前目标').waitFor();
+  await update(p=>{
+    const tasks=sampleTasks(12);
+    for(const [index,t] of Object.values(tasks).entries()) {
+      t.goalId=index<8?'past':'now';
+      t.state=index===0?'resolved':index<9?'accepted':index===9?'review_ready':'ready';
+      if(index===9)t.stageHeld=true;
+    }
+    p.tasks=tasks;
+    p.goals={past:{id:'past',title:'历史目标',state:'completed'},now:{id:'now',title:'批量导出',state:'active'}};
+    p.activeGoalId='now';
+  });
+  await checkRatio('75%','25%');
+  assert.deepEqual(await summary.locator('.completion-held').allTextContents(),Array(2).fill('初审通过，待终审 1 项'));
+  assert.deepEqual(await summary.locator('progress').evaluateAll(list=>list.map(el=>[el.value,el.max])),[[9,12],[1,4]]);
+  await page.locator('[data-tab="tasks"]').click();
+  await page.locator('#task-clear').click();
+  await page.locator('#task-goal').selectOption('past');
+  await page.locator('#task-search').fill('item1');
+  await checkRatio('75%','25%');
+  await page.setViewportSize({width:390,height:844});
+  await page.locator('#theme-toggle').click();
+  assert.ok(await summary.evaluate(el=>[el,...el.querySelectorAll('.completion-meter,.completion-top')].every(e=>e.scrollWidth<=e.clientWidth)));
+  await update(p=>{p.tasks.repair={...p.tasks.item11,id:'repair',title:'补修',dependsOn:['item11']};});
+  await checkRatio('69%','20%');
+  await update(p=>{
+    for(const t of Object.values(p.tasks))if(t.goalId==='now'){t.state='accepted';delete t.stageHeld;}
+  });
+  await checkRatio('100%','100%');
+  assert.equal(await summary.locator('.completion-held').count(),0);
+  assert.equal(await summary.locator('.completion-status').textContent(),'待收尾');
+  await update(p=>{
+    p.goals.now.state='completed';
+    p.goals.next={id:'next',title:'新目标',state:'active'};
+    p.activeGoalId='next';
+  });
+  assert.equal(await summary.locator('.completion-name').textContent(),'新目标');
+  assert.equal(await summary.locator('.completion-empty').textContent(),'暂无任务');
+  await update(p=>{p.activeGoalId=null;p.goals={};p.tasks={};});
+  assert.deepEqual(await summary.locator('.completion-empty').allTextContents(),['暂无任务','暂无当前目标']);
+  assert.equal(await percentages.count(),0);
+}
+
 module.exports=async function browserCheck(root,sampleTasks,traceClient) {
   const {chromium}=require('playwright');
   const home=require('node:os').homedir();
@@ -97,6 +156,11 @@ module.exports=async function browserCheck(root,sampleTasks,traceClient) {
     await page.waitForFunction(()=>document.querySelectorAll('#cards .project-card').length===20);
     metrics.homeMs=Math.round(performance.now()-t);
     const target=page.locator('#cards .project-card').filter({hasText:path.basename(workspace)});
+    if(process.env.TD_TEST_TASK_PROGRESS==='1') {
+      assert.equal(await target.locator('.completion-percent').textContent(),'100%');
+      const offline=page.locator('#cards .project-card').filter({hasText:'workspace19'});
+      assert.equal(await offline.locator('.completion-percent').textContent(),'74%');
+    }
     const open=performance.now();
     await target.getByText('进入控制台').click();
     await page.waitForFunction(()=>!!window.teamAt);
@@ -278,6 +342,69 @@ module.exports=async function browserCheck(root,sampleTasks,traceClient) {
       assert.equal(metrics.ensures,1);
       assert.equal(metrics.projects.length,1);
     }
+    // Exercise the official snapshot, SSE and task views with a controlled attempt.
+    if (process.env.TD_TEST_TASK_PROGRESS==='1') {
+      const start=Date.now()-125000, stamp=ms=>new Date(start+ms).toISOString();
+      const original=service.store.state.projects[projectId];
+      const oldTask=structuredClone(original.tasks.item37), oldStages=structuredClone(original.reviewStages);
+      const change=fn=>service.store.change(state=>{
+        const p=state.projects[projectId];
+        fn(p.tasks.item37,p.bindings.worker.clientId,p);
+      });
+      change((task,clientId,p)=>{
+        task.title='验证批量导出结果';
+        task.stageId='export';task.state='running';
+        p.reviewStages={round1:{id:'round1',stageId:'export',milestone:'批量导出',state:'collecting',
+          members:[{taskId:task.id}],reviewTaskIds:[task.id]}};
+        task.attempts=[{role:'worker',id:'clock-test',contractRevision:task.contractRevision,startedAt:stamp(0),claimedAt:stamp(1000),claimedBy:clientId,settled:false,
+          progress:{stage:'testing',at:stamp(120000),summary:'核对导出结果'}}];
+      });
+      const work=page.locator('#current-work .work-link').filter({hasText:'核对导出结果'});
+      await work.waitFor();
+      assert.match(await work.locator('.task-elapsed').textContent(),/^00:02:/);
+      await work.click();
+      const card=page.locator('.board-task[data-task-id="item37"]');
+      await card.getByText('测试中 · 核对导出结果',{exact:true}).waitFor();
+      assert.equal(await card.locator('[aria-current="step"]').textContent(),'执行');
+      assert.ok(await card.evaluate(el=>el.scrollHeight<=el.clientHeight));
+      const first=await card.locator('.task-elapsed').textContent();
+      assert.match(first,/^00:02:/);
+      await page.waitForFunction(value=>document.querySelector('[data-task-id="item37"] .task-elapsed').textContent!==value,first);
+      assert.match(await page.locator('#task-detail').textContent(),/进度上报时间/);
+      await page.locator('[data-board-view="list"]').click();
+      await page.setViewportSize({width:390,height:844});
+      assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth));
+      change(task=>{task.state='review_ready';Object.assign(task.attempts[0],{settled:true,settledAt:stamp(123000)});});
+      await card.getByText('待初审',{exact:true}).first().waitFor();
+      assert.equal(await card.locator('[aria-current="step"]').textContent(),'初审');
+      assert.doesNotMatch(await card.textContent(),/核对导出结果/);
+      change((task,clientId,p)=>{
+        task.stageHeld=true;
+        p.reviewStages.round1.state='reviewing';
+        p.reviewStages.round1.attempt={id:'final-clock',claimedBy:p.bindings.brain.clientId,startedAt:stamp(123000),settled:false};
+      });
+      await card.locator('[aria-current="step"]').filter({hasText:'终审'}).waitFor();
+      assert.match(await page.locator('#current-work').textContent(),/本轮历时/);
+      change((task,clientId,p)=>{
+        task.state='accepted';task.completedAt=stamp(124000);delete task.stageHeld;
+        const round=p.reviewStages.round1;
+        round.state='completed';round.verdict='pass';round.attempt.settled=true;round.attempt.settledAt=task.completedAt;
+      });
+      await card.getByText('00:02:04',{exact:true}).waitFor();
+      assert.equal(await card.locator('[data-live-start]').count(),0);
+      assert.deepEqual(await page.locator('#task-detail .task-elapsed').allTextContents(),['00:02:04','00:00:01','00:02:03']);
+      await page.setViewportSize({width:1440,height:1024});
+      await page.locator('[data-tab="events"]').click();
+      await page.locator('#clear-filter').click();
+      await page.locator('[data-tab="overview"]').click();
+      service.store.change(state=>{
+        const p=state.projects[projectId];
+        p.tasks.item37=oldTask;
+        if (oldStages) p.reviewStages=oldStages;
+        else delete p.reviewStages;
+      });
+      metrics.taskProgress=true;
+    }
     const resets=await page.evaluate(()=>window.resets);
     for(const stream of service.admin.streams)stream.res.end();
     await page.waitForFunction(()=>document.querySelector('#live').textContent.includes('中断'));
@@ -292,6 +419,10 @@ module.exports=async function browserCheck(root,sampleTasks,traceClient) {
     emit('重启后补发');
     await page.getByText('重启后补发',{exact:true}).waitFor();
     metrics.resets=await page.evaluate(()=>window.resets);
+    if(process.env.TD_TEST_TASK_PROGRESS==='1') {
+      await checkCompletion(page,service,projectId,sampleTasks);
+      metrics.completionProgress=true;
+    }
     assert.deepEqual(errors,[]);
     if(quick) {
       assert.equal(metrics.replay,0);

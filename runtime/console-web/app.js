@@ -1,4 +1,4 @@
-import { boardMarkup, buildBoard, renderBoard, matchesTask, endpointName, statusTone, taskStatus } from './task-board.mjs';
+import { boardMarkup, buildBoard, renderBoard, renderProgress, progressMeter, matchesTask, endpointName, statusTone, taskStatus, taskSpan, elapsedNode, tickElapsed, taskProgress, reportText } from './task-board.mjs';
 import { openCreateTask, openTeamSettings, renderTeam, commandTarget, rebindStatus } from './project-setup.mjs';
 import { commandLabels, lifecycleActions, needsDialog, retryChoice, submitLabel, buildCommand } from './command-policy.mjs';
 // [AI-added] 2026-09-19 00:25: Unified single-port console SPA. Home view renders the system project catalog; project view talks to the owning service through the catalog gateway (/catalog/api/p/<key>/*). Text-only rendering; authenticated same-origin monitoring and controls.
@@ -207,7 +207,10 @@ function card(project) {
   article.append(node('h3', name(project)));
   article.append(node('code', project.workspace));
   const outdated = project.online && consoleVersion && project.serviceVersion && project.serviceVersion !== consoleVersion;
-  article.append(node('p', `任务 ${project.taskCount} · 未完成 ${project.activeTaskCount} · ${project.online ? `服务运行中 · v${project.serviceVersion || '未知'}` : '服务未运行'}`, 'card-meta'));
+  if (!bad) article.append(progressMeter('项目总进度', {
+    total:project.taskCount, complete:project.taskCount - project.activeTaskCount
+  }));
+  article.append(node('p', `未完成 ${project.activeTaskCount} · ${project.online ? `服务运行中 · v${project.serviceVersion || '未知'}` : '服务未运行'}`, 'card-meta'));
   if (outdated) article.append(badge(`服务仍为旧版本，待重启`, 'warning'));
   const actions = node('div', undefined, 'card-actions');
   if (project.dataExists) actions.append(project.online ? serviceButton(project, 'stop') : serviceButton(project, 'start'), ...(project.online ? [serviceButton(project, 'restart')] : []));
@@ -264,7 +267,11 @@ function showProject(key) {
   tasksPanel.innerHTML = boardMarkup;
   const eventsPanel = node('section', undefined, 'tab-panel'); eventsPanel.id = 'tab-events'; eventsPanel.hidden = true;
   eventsPanel.innerHTML = '<section class="panel"><div class="panel-heading"><div><h2>交互事件</h2><p>实时变化与保留期内历史</p></div><button id="pause-events">暂停滚动</button></div><div class="filters"><input id="search" placeholder="搜索错误、事件或编号" aria-label="搜索事件"><select id="level" aria-label="事件等级"><option value="">所有等级</option><option value="error">错误</option><option value="info">信息</option></select><select id="provider" aria-label="平台"><option value="">所有平台</option><option>qoder</option><option>codex</option><option>mimo</option><option>opencode</option><option>codearts</option><option>antigravity</option><option>dsh</option></select><button id="filter-events">筛选</button><button id="clear-filter">清除对象筛选</button></div><div id="event-scope" class="subtle scope"></div><div id="events" class="event-list"></div><button id="older" class="load-more">加载更早事件</button></section>';
-  view.append(back, head, tabs, overviewPanel, tasksPanel, eventsPanel);
+  const progress = node('section', undefined, 'completion-summary');
+  progress.id = 'completion-summary';
+  progress.setAttribute('aria-label', '任务完成进度');
+  progress.hidden = true;
+  view.append(back, head, tabs, progress, overviewPanel, tasksPanel, eventsPanel);
   $('task-filter').onchange = () => renderTasks();
   $('task-stage').onchange = () => renderTasks();
   $('task-goal').onchange = () => renderTasks();
@@ -328,12 +335,21 @@ async function goalCreated(result) {
   if (ctx?.key === result.key) await refresh();
   else location.hash = `#/p/${result.key}`;
 }
+function clockTime() {
+  return ctx.connected && !currentProject()?.readOnly ? Date.now() : Date.parse(ctx.snapshot.observedAt);
+}
+function attemptElapsed(a) {
+  return elapsedNode({ start:a.startedAt, end:a.settledAt, live:!a.settled }, clockTime());
+}
 function renderStatus() {
   const cluster = $('status-cluster');
   if (!cluster || !ctx) return;
   cluster.classList.remove('is-running', 'is-stopping', 'is-down');
   const snapshot = ctx.snapshot;
   if (!snapshot) return;
+  const now = clockTime();
+  tickElapsed($('current-work'), now);
+  if (ctx.tab === 'tasks') tickElapsed($('tab-tasks'), now);
   const health = snapshot.health?.status || 'unknown';
   const pidText = snapshot.pid != null ? String(snapshot.pid) : '未上报';
   const streamNote = ctx.connected ? '' : ' · 实时同步已断开';
@@ -403,10 +419,24 @@ function openWork(work) {
   } else if (work.taskIds.length) selectTask(work.taskIds[0]);
   else selectConnection(work.connection.id);
 }
-function workButton(work, withEndpoint = false) {
+function workButton(work, withEndpoint = false, board) {
   const b = node('button', undefined, 'work-link ' + statusTone(work.phase));
   b.type = 'button';
   b.append(node('strong', work.label), document.createTextNode([withEndpoint && endpointName(work.connection), work.subject].filter(Boolean).join(' · ')));
+  if (board && work.stageAttempt) {
+    b.append('本轮历时 ', attemptElapsed(work.stageAttempt));
+  } else if (board && work.taskIds.length === 1) {
+    const task = board.byId.get(work.taskIds[0]);
+    if (task) {
+      const progress = taskProgress(task, board.reviews.get(task.id), work);
+      b.append('历时 ', elapsedNode(taskSpan(task), clockTime()));
+      if (progress.report) {
+        const summary = node('span', progress.text, 'work-report');
+        summary.title = progress.text;
+        b.append(summary);
+      }
+    }
+  }
   b.onclick = event => { event.stopPropagation(); openWork(work); };
   return b;
 }
@@ -425,9 +455,12 @@ function renderProject() {
   $('add-goal').disabled = !p || !!p.archivedAt || !!p.readOnly;
   renderProjectActions(p);
   const board = buildBoard(p || {}), work = board.work;
+  const progress = $('completion-summary');
+  progress.hidden = !p || ctx.tab === 'events';
+  if (!progress.hidden) renderProgress(progress, board.progress);
   const strip = $('current-work'); strip.hidden = !p;
   strip.replaceChildren(node('h2', p?.readOnly || !ctx.connected ? '最近工作记录' : '当前工作'),
-    ...(work.length ? work.map(w => workButton(w, true)) : [node('span', '暂无在途工作', 'subtle')]));
+    ...(work.length ? work.map(w => workButton(w, true, board)) : [node('span', '暂无在途工作', 'subtle')]));
   if (ctx.tab === 'overview') renderTeam(p, {
     work,
     onMemberAction: (action, binding, invitationId) => openCommand(action, null, { binding, invitationId }),
@@ -584,7 +617,7 @@ function renderTasks(board) {
     project.readOnly, project.archivedAt, board.work.map(w => [w.connection.id, w.phase, w.subject, w.taskIds]), options]);
   if (ctx.taskSignature === signature) return;
   ctx.taskSignature = signature;
-  renderBoard($('tab-tasks'), project, options, {
+  renderBoard($('tab-tasks'), project, { ...options, now:clockTime() }, {
     select:selectTask, taskActions,
     stage:id => { $('task-stage').value = id; $('task-filter').value = 'all'; $('task-search').value = ''; renderTasks(); }
   }, board);
@@ -600,7 +633,14 @@ function renderTaskDetail(board) {
   const group = board.stages.find(s => s.id === t.stageId);
   const owner = board.workByTask.get(t.id), status = taskStatus(t, owner);
   const heading = node('h3', t.id + ' · '); heading.append(badge(status.text, statusTone(status.key)));
-  box.replaceChildren(heading, detailRows([['任务', t.title], ...(owner ? [['当前处理端', endpointName(owner.connection) + ' · ' + owner.label]] : []), ['所属目标', currentProject()?.goals?.find(goal => goal.id === t.goalId)?.title || t.goalId || '未关联目标'], ['契约版本', t.contractRevision], ['依赖', t.dependsOn.join('、') || '无'],
+  const span = taskSpan(t), progress = taskProgress(t, board.reviews.get(t.id), owner);
+  const elapsed = elapsedNode(span, clockTime());
+  elapsed.title = '含审核、等待、暂停与返修';
+  box.replaceChildren(heading, detailRows([['任务', t.title],
+    ['当前进度', progress.text], ...(progress.report?.at ? [['进度上报时间', fullTime(progress.report.at)]] : []),
+    ['任务历时（含等待）', elapsed], ['首次派发', span.start ? fullTime(span.start) : '—'],
+    ...(terminalTask(t) ? [['结束时间', span.end ? fullTime(span.end) : '—']] : []),
+    ...(owner ? [['当前处理端', endpointName(owner.connection) + ' · ' + owner.label]] : []), ['所属目标', currentProject()?.goals?.find(goal => goal.id === t.goalId)?.title || t.goalId || '未关联目标'], ['契约版本', t.contractRevision], ['依赖', t.dependsOn.join('、') || '无'],
     ['替代目标', (t.supersedes || []).join('、') || '无'], ['解决依据', t.resolution ? `${t.resolution.replacementTaskId}：${t.resolution.reason}` : '无'],
     ['大脑处置', ['blocked','uncertain'].includes(t.state) && t.attention?.waitReason ? '等待用户决定：' + t.attention.waitReason : ['blocked','uncertain'].includes(t.state) && t.attention?.remediationTaskId ? '替代任务处理中：' + t.attention.remediationTaskId : ['blocked','uncertain'].includes(t.state) && t.attention ? '阻塞尚未解决，等待大脑实际处置' : '无'], ['当前错误', t.error || '无']]));
   box.append(taskActions(t));
@@ -608,15 +648,17 @@ function renderTaskDetail(board) {
   if (group) {
     box.append(detailRows([['所属阶段', group.latest.milestone], ['本次整体审核范围', [...group.taskIds].join('、')], ['最新轮次', group.latest.id]]));
     for (const r of group.rounds.filter(r => (r.reviewTaskIds || r.members.map(m => m.taskId)).includes(t.id))) {
-      box.append(detailRows([['大脑终审轮次', r.id], ['阶段结论', ({pass:'通过',needs_fix:'需补修',blocked:'阻塞'}[r.verdict] || '尚未结算')], ['终审领取', r.attempt?.claimedAt ? fullTime(r.attempt.claimedAt) : '未领取']]));
+      box.append(detailRows([['大脑终审轮次', r.id], ['阶段结论', ({pass:'通过',needs_fix:'需补修',blocked:'阻塞'}[r.verdict] || '尚未结算')], ['终审领取', r.attempt?.claimedAt ? fullTime(r.attempt.claimedAt) : '未领取'], ['本轮终审历时', r.attempt ? attemptElapsed(r.attempt) : '未开始']]));
     }
   } else box.append(node('p', '尚未登记阶段，提交阶段计划后统一终审。', 'subtle'));
   for (const a of t.attempts) {
-    box.append(node('h3', `${label(a.role)} · ${a.provider || '未知平台'}`));
+    const attemptTitle = node('h3', `${label(a.role)} · ${a.provider || '未知平台'} · 历时 `);
+    attemptTitle.append(attemptElapsed(a));
+    box.append(attemptTitle);
     const timeline = node('div', undefined, 'timeline');
     for (const [title, at, state] of [['已派发', a.startedAt, 'prepared'], [`通知：${label(a.wakeNotice?.status)}`, a.wakeNotice?.at, a.wakeNotice?.status],
       [a.claimedBy ? '已领取' : a.settled ? '无领取记录' : '待领取', a.claimedAt, a.claimedBy ? 'claimed' : 'unknown'],
-      [a.progress?.stage ? `${label(a.progress.stage)} · ${a.progress.summary}` : '暂无进度上报', a.progress?.at, a.progress?.stage],
+      [reportText(a.progress) || '暂无进度上报', a.progress?.at, a.progress?.stage],
       [a.settled ? '已结算' : '等待下一步', a.settledAt, a.settled ? 'settled' : 'unknown']]) {
       const step = node('div', title, 'step ' + statusTone(state)); step.append(node('small', at ? fullTime(at) : '—')); timeline.append(step);
     }
@@ -718,7 +760,7 @@ function subscribe() {
   stream.onopen = () => { if (active()) { owner.connected = true; live(true); renderHealth(); } };
   stream.onerror = () => {
     if (!active()) return;
-    owner.connected = false; live(false);
+    owner.connected = false; live(false); renderStatus();
     const heading = $('current-work')?.querySelector('h2');
     if (heading) heading.textContent = '最近工作记录';
     banner('与服务的实时连接已断开，当前显示最后快照。服务停止后请返回项目目录重新进入。');
