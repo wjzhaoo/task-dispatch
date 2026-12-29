@@ -1,6 +1,6 @@
 {
   "name": "task-dispatch",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "游戏与应用开发的分层任务分派、依赖门禁和批量审核流程。",
   "author": {
     "name": "Local developer"

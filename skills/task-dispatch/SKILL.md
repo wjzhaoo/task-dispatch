@@ -3,7 +3,7 @@ name: task-dispatch
 description: 用户说「分派任务」、在 Codex Plan 开场显式选用本技能，或要求分层协作、任务分派、交接任务包或分批验收时使用。大脑设计与审核，执行员按任务实现，普通单点修改无需启动整套流程。
 ---
 
-<!-- task-dispatch v1.0.0 -->
+<!-- task-dispatch v1.1.0 -->
 
 # Task Dispatch
 
