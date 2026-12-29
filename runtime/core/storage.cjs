@@ -47,6 +47,16 @@ function validateState(state) {
   for (const p of Object.values(state.projects)) {
     if (p.mode !== 'desktop' || !p.tasks || typeof p.projectBudgetEnabled !== 'boolean' || !Number.isSafeInteger(p.turns)) throw Error('Unsupported project structure: ' + p.id);
     if (p.maxTurns !== null) limit(p.maxTurns);
+    // Optional in v2. Reject corrupt operation targets before any replay I/O.
+    if (p.recovery !== undefined) {
+      const r = p.recovery;
+      if (!r || r.state !== 'queued' || !/^[a-f0-9-]{36}$/.test(r.id) || !r.request || !r.target ||
+          r.target.projectId !== p.id || !p.reviewStages?.[r.roundId] || !Array.isArray(r.affectedTasks) ||
+          !r.affectedTasks.includes(r.taskId) || !r.affectedTasks.every(key=>Object.hasOwn(p.tasks,key)))
+        throw Error('Unsupported recovery record: ' + p.id);
+    }
+    if ((p.recoveryHistory !== undefined && !Array.isArray(p.recoveryHistory)) ||
+        (p.logApprovals !== undefined && !Array.isArray(p.logApprovals))) throw Error('Unsupported recovery history');
     if (p.webSetup && (!p.goals || Array.isArray(p.goals) || !Array.isArray(p.goalQueue) || !p.staffing || !Array.isArray(p.staffing.workers) || !p.webSetup.invitations)) throw Error('Unsupported managed project structure: ' + p.id);
     for (const goal of Object.values(p.goals || {})) if (goal.legacy || goal.legacyFingerprint) throw Error('Unsupported goal structure: ' + goal.id);
     for (const round of Object.values(p.reviewStages || {})) {

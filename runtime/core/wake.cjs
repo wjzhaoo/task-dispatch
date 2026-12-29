@@ -27,22 +27,25 @@ function pendingNotice(p, marker, taskId) {
     }
     return;
   }
+  if (p.recovery) return;
+  const selected = require('./brain-jobs.cjs').next(p);
   let record;
   if (marker.startsWith('TASK-DISPATCH-PLANNING:')) {
+    if (selected && selected.kind !== 'planning') return;
     if (p.planning?.state === 'pending' && !p.planning.needsAttention &&
         marker === 'TASK-DISPATCH-PLANNING:' + p.planning.id &&
         !Object.values(p.tasks).some(t => ['running','reviewing','uncertain'].includes(t.state))) record = p.planning;
   } else if (marker.startsWith('TASK-DISPATCH-BATCH:')) {
-    const job = require('./stage-review.cjs').job(p);
+    const job = selected?.kind?.startsWith('stage_') && selected;
     if (job && marker === 'TASK-DISPATCH-BATCH:' + (job.attemptId || job.alertId)) {
       const batch = p.reviewStages[job.roundId];
       if (job.kind !== 'stage_review' || !batch.attempt?.claimedBy) record = batch;
     }
   } else if (marker.startsWith('TASK-DISPATCH-SCOPE:')) {
-    const job = require('./scope-recovery.cjs').job(p);
+    const job = selected?.kind === 'scope_attention' && selected;
     if (job && marker === 'TASK-DISPATCH-SCOPE:' + job.alertId) record = p.tasks[job.taskId].scopeAlert;
   } else if (marker.startsWith('TASK-DISPATCH-ATTENTION:')) {
-    const job = require('./brain-attention.cjs').job(p);
+    const job = selected?.kind === 'task_attention' && selected;
     if (job && marker === 'TASK-DISPATCH-ATTENTION:' + job.alertId) record = p.tasks[job.taskId].attention;
   }
   if (record && !require('./work-gate.cjs').taskExecuting(p)) return {key:'brain', record};
@@ -95,14 +98,13 @@ function readyTargets(p) {
     if (run?.delivery && !run.settled && !run.claimedBy)
       add(bindingKey(run),run,'TASK-DISPATCH-WAKE:'+run.id);
   }
-  if(p.bindings?.brain?.armed && !require('./work-gate.cjs').taskExecuting(p)) {
-    const stage=require('./stage-review.cjs').job(p);
-    if(stage && (stage.kind!=='stage_review'||!p.reviewStages[stage.roundId].attempt.claimedBy))
-      add('brain',p.reviewStages[stage.roundId],'TASK-DISPATCH-BATCH:'+(stage.attemptId||stage.alertId));
-    const scope=require('./scope-recovery.cjs').job(p), attention=require('./brain-attention.cjs').job(p);
-    if(scope)add('brain',p.tasks[scope.taskId].scopeAlert,'TASK-DISPATCH-SCOPE:'+scope.alertId);
-    if(attention)add('brain',p.tasks[attention.taskId].attention,'TASK-DISPATCH-ATTENTION:'+attention.alertId);
-    if(p.planning?.state==='pending' && !p.planning.needsAttention)add('brain',p.planning,'TASK-DISPATCH-PLANNING:'+p.planning.id);
+  if(p.bindings?.brain?.armed && !p.recovery && !require('./work-gate.cjs').taskExecuting(p)) {
+    const job=require('./brain-jobs.cjs').next(p);
+    if(job?.kind==='scope_attention')add('brain',p.tasks[job.taskId].scopeAlert,'TASK-DISPATCH-SCOPE:'+job.alertId);
+    else if(job?.kind==='task_attention')add('brain',p.tasks[job.taskId].attention,'TASK-DISPATCH-ATTENTION:'+job.alertId);
+    else if(job?.kind==='stage_attention'||(job?.kind==='stage_review'&&!p.reviewStages[job.roundId].attempt.claimedBy))
+      add('brain',p.reviewStages[job.roundId],'TASK-DISPATCH-BATCH:'+(job.attemptId||job.alertId));
+    else if(p.planning?.state==='pending' && !p.planning.needsAttention)add('brain',p.planning,'TASK-DISPATCH-PLANNING:'+p.planning.id);
   }
   return targets.length ? JSON.stringify(targets) : '';
 }
@@ -284,15 +286,16 @@ class Wake {
         finally { if(this.desktop.d.reviewerChecks?.get(p.id)===reviewer.clientId)this.desktop.d.reviewerChecks.delete(p.id); }
       }
       if(this.stopped || this.desktop.d.pendingSettlements.size)return;
-      if(waiting)continue;
+      if(waiting || this.store.state.projects[p.id].recovery)continue;
       if (p.resumeWake) {
         const resume = () => require('./resume-wake.cjs').deliver(this,p.id);
         await (this.desktop.d.work ? this.desktop.d.work.notify(p.id,resume) : resume());
       }
       require('./planning.cjs').reconcile(this.store,p.id);
-      if(require('./stage-review.cjs').job(this.store.state.projects[p.id]))await this.batchNotice(p.id);
-      else if(require('./scope-recovery.cjs').job(this.store.state.projects[p.id]))await this.scopeNotice(p.id);
-      else if(require('./brain-attention.cjs').job(this.store.state.projects[p.id]))await this.attentionNotice(p.id);
+      const job=require('./brain-jobs.cjs').next(this.store.state.projects[p.id]);
+      if(job?.kind==='scope_attention')await this.scopeNotice(p.id);
+      else if(job?.kind==='task_attention')await this.attentionNotice(p.id);
+      else if(job?.kind==='stage_attention'||job?.kind==='stage_review')await this.batchNotice(p.id);
       else await this.planningNotice(p.id);
       for(const t of Object.values(p.tasks)) {
         const r=t.attempts.at(-1),b=r&&p.bindings?.[bindingKey(r)];
@@ -373,8 +376,8 @@ class Wake {
     const q=p.tasks[job.taskId].scopeAlert;
     if(q.wakeNotice?.status==='sent')return;
     const marker='TASK-DISPATCH-SCOPE:'+q.id;
-    const message = b.wake.provider === 'codex' ? `项目 ${projectId} 的任务 ${job.taskId} 越界纠正需要大脑处理。请用已有凭据 claim 读取 scope_attention，核对差异并说明阻塞后 scope-ack；不要扩大 worker 修改计划的权限。`
-      : `项目 ${projectId} 的任务 ${job.taskId} 越界纠正需要大脑处理。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 claim 读取 scope_attention；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。核对差异并说明阻塞后实际执行 scope-ack；不要扩大 worker 修改计划的权限。`;
+    const message = b.wake.provider === 'codex' ? `项目 ${projectId} 的任务 ${job.taskId} 越界纠正需要大脑处理。请用已有凭据 claim 读取 scope_attention，按实际 alertId 执行 recovery-preview 和 recover，越界纠正保留原执行员与权限。`
+      : `项目 ${projectId} 的任务 ${job.taskId} 越界纠正需要大脑处理。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 claim 读取 scope_attention；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。按实际 alertId 执行 recovery-preview 和 recover，越界纠正保留原执行员与权限。`;
     await this.notify(p, b, marker, message, '越界阻塞通知送达不确定，不自动重发。');
   }
   async attentionNotice(projectId) {
@@ -383,8 +386,8 @@ class Wake {
     const q=p.tasks[job.taskId].attention;
     if(q.wakeNotice?.status==='sent')return;
     const marker='TASK-DISPATCH-ATTENTION:'+q.id;
-    const message = b.wake.provider === 'codex' ? `项目 ${projectId} 的任务 ${job.taskId} 处于 ${q.kind} 状态，需要大脑处理。请用已有凭据 claim 读取 task_attention，核对状态并向用户说明阻塞原因，处置后执行 attention-ack；原因未核实前不要盲目重试。`
-      : `项目 ${projectId} 的任务 ${job.taskId} 处于 ${q.kind} 状态，需要大脑处理。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 claim 读取 task_attention；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。核对状态并向用户说明阻塞原因，处置后实际执行 attention-ack；原因未核实前不要盲目重试。`;
+    const message = b.wake.provider === 'codex' ? `项目 ${projectId} 的任务 ${job.taskId} 处于 ${q.kind} 状态，需要大脑处理。请用已有凭据 claim 读取 task_attention，按实际 alertId 执行 recovery-preview 和 recover。技术故障自行处置，确需用户决定才用 attention-ack --wait-reason。`
+      : `项目 ${projectId} 的任务 ${job.taskId} 处于 ${q.kind} 状态，需要大脑处理。必须立即调用终端/命令工具，原样复用本会话已有的客户端、credential 和 data 路径，实际执行 claim 读取 task_attention；不得只展示、复述或建议命令，不得凭记忆重写路径。若宿主无法调用终端，明确报告阻塞。按实际 alertId 执行 recovery-preview 和 recover。技术故障自行处置，确需用户决定才用 attention-ack --wait-reason。`;
     await this.notify(p, b, marker, message, '任务阻塞通知送达不确定，不自动重发。');
   }
   async batchNotice(projectId){
@@ -399,7 +402,7 @@ class Wake {
       }
       return;
     }
-    await this.notify(p, binding, marker, `项目 ${projectId} 有 ${job.kind} 待办。立即调用终端工具，复用已有客户端、credential 和 data 路径实际执行 claim，并完成批次逐项审核或阻塞处置。不要仅展示命令；领取后按返回指令提交并 park。`,
+    await this.notify(p, binding, marker, `项目 ${projectId} 有 ${job.kind} 待办。立即调用终端工具，复用已有客户端、credential 和 data 路径实际执行 claim，按领取结果完成整阶段终审，或用 recovery-preview 和 recover 自行处置本次故障。不要仅展示命令；领取后按返回指令提交并 park。`,
       '批次通知送达不确定，请核对目标会话；不自动重发。');
   }
   async close(){this.stopped=true;clearImmediate(this.scheduled);this.pending.clear();await this.busy;}

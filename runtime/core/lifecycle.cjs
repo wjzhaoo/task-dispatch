@@ -1,7 +1,8 @@
 // [AI-added] 2026-09-16: Explicit operator lifecycle changes; never remove workspace files.
 'use strict';
 const path = require('node:path');
-const { atomic, id } = require('./storage.cjs');
+const { atomic, id, read } = require('./storage.cjs');
+const activities = require('./brain-activities.cjs');
 const { DEFAULT_LIMIT, taskFields } = require('./attempts.cjs');
 const { bindingKey, restoreStandby } = require('./bindings.cjs');
 
@@ -28,18 +29,124 @@ function recoverStandby(store, project) {
     for (const [key, b] of eligible) restoreStandby(s.projects[project.id], key, b.clientId);
   });
 }
-function descendants(p, taskId) {
+// A v2 store may have been reset by a version which only closed planning.
+// A reset round or its committed audit record is proof; a timeout is not.
+function recoverActivities(store, p) {
+  const open = Object.values(p.brainActivities || {}).filter(a => !a.settled && !a.settledAt);
+  if (!open.length) return;
+  const sources = new Set();
+  for (const round of Object.values(p.reviewStages || {})) {
+    if (round.state === 'reset' && round.alertId) sources.add('stage:' + round.alertId);
+  }
+  const live = activities.taskSources(Object.values(p.tasks));
+  const unknown = new Set(open.map(a => a.source).filter(s => /^(attention|scope):/.test(s) && !live.has(s)));
+  if (unknown.size) {
+    for (const event of store.state.events) {
+      if (event.projectId !== p.id || event.type !== 'reset_task' || !/^[a-f0-9-]{36}$/.test(event.resetId)) continue;
+      let audit;
+      try { audit = read(path.join(store.root, 'task-resets', event.resetId + '.json')); }
+      catch { continue; } // Missing or unreadable evidence is not permission to unlock.
+      if (audit.projectId !== p.id || audit.resetId !== event.resetId || !Array.isArray(audit.tasks)) continue;
+      const members = audit.tasks.filter(t => t && event.affectedTasks?.includes(t.id));
+      for (const source of activities.taskSources(members)) if (unknown.delete(source)) sources.add(source);
+      if (!unknown.size) break;
+    }
+  }
+  if (open.some(a => sources.has(a.source))) {
+    store.change(s => activities.finishSources(store, s, s.projects[p.id], sources, 'reset_reconciled'));
+  }
+}
+
+function descendants(p, taskId, {currentOnly = false} = {}) {
   const found = new Set([taskId]);
   for (let changed = true; changed;) {
     changed = false;
     for (const t of Object.values(p.tasks)) if (!found.has(t.id) && (t.dependsOn || []).some(k => found.has(k))) { found.add(t.id); changed = true; }
     for (const round of Object.values(p.reviewStages || {})) {
+      if (currentOnly && round.state === 'reset') continue;
       const members = round.reviewTaskIds;
       if (members.some(k => found.has(k))) for (const key of members) if (!found.has(key)) { found.add(key); changed = true; }
     }
   }
   return [...found];
 }
+// Shared invalidation never restores files or replays an old receipt.
+// The console and the brain deliberately use different pause and budget rules.
+function saveReset(store, p, affected, batches, resetId, at, reason, recoveryId) {
+  const tasks = affected.map(key => p.tasks[key]);
+  atomic(path.join(store.root, 'task-resets', resetId + '.json'), {
+    resetId, at, projectId:p.id, reason, tasks, reviewStages:batches,
+    ...(recoveryId ? {recoveryId} : {}), ...(p.goals ? {goal:p.goals[tasks[0].goalId]} : {})
+  });
+}
+
+function carryHistory(t) {
+  // Keep usage and attempt identity, without reviving the old delivery.
+  const priorAttempts = (t.priorAttempts || []).concat(t.attempts.map(run => {
+    const {delivery, snapshotPolicy, reviewPolicy, scopeRecovery, ...record} = run;
+    return record;
+  }));
+  return {priorAttempts, priorStageRefs:[...(t.priorStageRefs || []), ...(t.stageReviewRefs || [])],
+    maxAttempts:t.maxAttempts, currentWorkerId:t.currentWorkerId, requiredCapability:t.requiredCapability,
+    ...(t.instructionHistory ? {instructionHistory:t.instructionHistory} : {}),
+    ...(t.supersedes ? {supersedes:t.supersedes, supersedeReason:t.supersedeReason} : {})};
+}
+
+function invalidate(store, state, q, affected, batches, resetId, at, automatic) {
+  const sources = activities.taskSources(affected.map(key => q.tasks[key]));
+  for (const batch of batches) {
+    const round = q.reviewStages[batch.id];
+    if (round.alertId) sources.add('stage:' + round.alertId);
+    round.state = 'reset';
+    if (round.attempt && !round.attempt.settled) Object.assign(round.attempt,{settled:true,settledAt:at,outcome:'reset'});
+  }
+  const keep = ['id','goalId','title','instructions','acceptance','allowedPaths','dependsOn','validationProfile',
+    'userConstraints','constraintDecisions','taskLogPath'];
+  for (const key of affected) {
+    const old = q.tasks[key];
+    const definition = Object.fromEntries(keep.filter(k => old[k] !== undefined).map(k => [k, old[k]]));
+    q.tasks[key] = { ...definition, ...taskFields({workerId:old.plannedWorkerId, requiredCapability:old.plannedRequiredCapability}),
+      ...(automatic ? carryHistory(old) : {}), contractRevision:old.contractRevision,
+      state:'ready', attempts:[], repairs:0, sessions:{}, findings:[], resetCount:(old.resetCount || 0) + 1, lastResetId:resetId, resetAt:at };
+  }
+  const targets = new Set(affected);
+  if (q.planning && [...(q.planning.acceptedTaskIds || []), ...(q.planning.resetTaskIds || [])].some(k => targets.has(k))) {
+    sources.add('planning:' + q.planning.id);
+    delete q.planning;
+  }
+  activities.finishSources(store, state, q, sources, 'reset_task', at);
+  if (!automatic && q.recovery && q.recovery.affectedTasks.some(key => targets.has(key))) {
+    store.event(state,'recovery_superseded',{projectId:q.id,recoveryId:q.recovery.id,resetId});
+    delete q.recovery;
+  }
+  q.planningHistory = (q.planningHistory || []).flatMap(h => {
+    if (automatic && !h.acceptedTaskIds?.some(k=>targets.has(k))) return [h];
+    const acceptedTaskIds = (h.acceptedTaskIds || []).filter(k => !targets.has(k));
+    return acceptedTaskIds.length ? [{...h,acceptedTaskIds}] : [];
+  });
+  delete q.completedAt;
+  if (!automatic) q.paused = true;
+  if (q.goals) {
+    const goal = q.goals[q.tasks[affected[0]].goalId];
+    goal.state = 'active'; delete goal.completedAt; delete goal.summary; delete goal.blockedReason;
+    q.activeGoalId = goal.id; q.goalQueue = q.goalQueue.filter(key => key !== goal.id);
+    q.startup = { ...q.startup, state:'started', goalId:goal.id };
+  }
+}
+
+function rebuild(d, project, record) {
+  const {store} = d, {affectedTasks, id:resetId, reason, at} = record;
+  const batches = Object.values(project.reviewStages || {}).filter(b =>
+    b.state !== 'reset' && b.reviewTaskIds.some(k => affectedTasks.includes(k)));
+  if (!store.batching || project.recovery?.id !== resetId || project.paused ||
+      affectedTasks.some(k => !project.tasks[k] || project.tasks[k].goalId !== record.goalId) ||
+      batches.some(b => b.reviewTaskIds.some(k => !affectedTasks.includes(k)))) throw Error('Stale recovery scope');
+  saveReset(store, project, affectedTasks, batches, resetId, at, reason, resetId);
+  invalidate(store, store.state, project, affectedTasks, batches, resetId, at, true);
+  store.event(store.state, 'reset_task', {projectId:project.id, taskId:record.taskId, resetId, reason,
+    affectedTasks, recoveryId:resetId, actor:'brain'});
+}
+
 function riskyTasks(p, ids) {
   return Object.values(p.brainActivities || {}).some(activity => !activity.settled && !activity.settledAt)
     || Object.values(p.reviewStages || {}).some(batch => batch.reviewTaskIds.some(key => ids.includes(key)))
@@ -79,7 +186,7 @@ function apply(admin, input) {
   const at = new Date().toISOString(), resetId = id();
   if (input.action === 'reset-task') {
     // Save the old records before clearing them. These are audit evidence, never replayed.
-    atomic(path.join(store.root, 'task-resets', resetId + '.json'), { resetId, at, projectId: p.id, reason: input.reason, tasks: affected.map(k => p.tasks[k]),reviewStages:batches, ...(p.goals ? { goal: p.goals[goalIds[0]] } : {}) });
+    saveReset(store, p, affected, batches, resetId, at, input.reason);
   }
   store.change(s => {
     const q = s.projects[p.id];
@@ -94,30 +201,7 @@ function apply(admin, input) {
       if (!q.archivedAt) throw Error('项目未归档');
       delete q.archivedAt; q.paused = true;
     } else {
-      for(const b of batches){const v=q.reviewStages[b.id];v.state='reset';if(v.attempt){v.attempt.settled=true;v.attempt.settledAt=at;v.attempt.outcome='reset';}}
-      const keep = ['id','goalId','title','instructions','acceptance','allowedPaths','dependsOn','validationProfile','contractRevision'];
-      for (const key of affected) {
-        const old = q.tasks[key];
-        const definition = Object.fromEntries(keep.filter(k => old[k] !== undefined).map(k => [k, old[k]]));
-        q.tasks[key] = { ...definition, ...taskFields({workerId:old.plannedWorkerId,requiredCapability:old.plannedRequiredCapability}), contractRevision:old.contractRevision,
-          state: 'ready', attempts: [], repairs: 0, sessions: {}, findings: [], resetCount: (old.resetCount || 0) + 1, lastResetId: resetId, resetAt: at };
-      }
-      const targets = new Set(affected);
-      if (q.planning && [...(q.planning.acceptedTaskIds || []), ...(q.planning.resetTaskIds || [])].some(k => targets.has(k))) {
-        for (const activity of Object.values(q.brainActivities || {})) if (!activity.settledAt && activity.source === 'planning:' + q.planning.id) {
-          activity.settled = true; activity.settledAt = at;
-          store.event(s, 'brain_activity_ended', {projectId: p.id, activityId: activity.id});
-        }
-        delete q.planning;
-      }
-      q.planningHistory = (q.planningHistory || []).map(h => ({ ...h, acceptedTaskIds: (h.acceptedTaskIds || []).filter(k => !targets.has(k)) })).filter(h => h.acceptedTaskIds.length);
-      delete q.completedAt; q.paused = true;
-      if (q.goals) {
-        const goal = q.goals[goalIds[0]];
-        goal.state = 'active'; delete goal.completedAt; delete goal.summary; delete goal.blockedReason;
-        q.activeGoalId = goal.id; q.goalQueue = q.goalQueue.filter(key => key !== goal.id);
-        q.startup = { ...q.startup, state: 'started', goalId: goal.id };
-      }
+      invalidate(store, s, q, affected, batches, resetId, at, false);
     }
     store.event(s, input.action.replaceAll('-', '_'), { projectId: p.id, taskId: input.taskId, reason: input.reason, summary: `${input.reason}；影响任务：${affected.join(', ') || '无'}`, affectedTasks: affected, ...(input.action === 'reset-task' ? { resetId } : {}) });
   });
@@ -130,4 +214,4 @@ function apply(admin, input) {
   d.work.refresh();
   return { message: view.message, affectedTasks: affected, ...(input.action === 'reset-task' ? { resetId, paused: true, maxAttempts: DEFAULT_LIMIT } : {}) };
 }
-module.exports = { preview, apply, descendants, recoverStandby };
+module.exports = { preview, apply, rebuild, descendants, recoverStandby, recoverActivities };

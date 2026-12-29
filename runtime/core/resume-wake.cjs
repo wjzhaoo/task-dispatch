@@ -5,6 +5,7 @@ const {deliver:deliverNotice} = require('../../packages/session-wake/core/delive
 
 // The dispatcher runs one attempt at a time in a shared workspace. Continue may also find a claimed planning job.
 function owner(project) {
+  if (project.recovery) return; // The saved intent advances on the next service tick.
   for (const task of Object.values(project.tasks)) {
     const run = task.attempts.at(-1);
     if (run?.claimedBy && !run.settled && run.delivery && ['running', 'reviewing'].includes(task.state)) {
@@ -16,6 +17,14 @@ function owner(project) {
     return { key: 'brain', clientId: stage.attempt.claimedBy, workId: stage.attempt.id };
   }
   const plan = project.planning, brain = project.bindings?.brain;
+  const alert = require('./brain-jobs.cjs').attention(project) || require('./stage-review.cjs').job(project);
+  if (alert?.alertId && brain) {
+    const prefix = {task_attention:'attention:',stage_attention:'stage:',scope_attention:'scope:'}[alert.kind];
+    const source = prefix + alert.alertId;
+    const activity = project.brainActivities?.[require('./brain-activities.cjs').autoId(brain,source,project)];
+    if (activity && !activity.settledAt && !activity.settled && activity.clientId === brain.clientId)
+      return {key:'brain',clientId:brain.clientId,workId:alert.alertId};
+  }
   if (plan?.state === 'pending' && brain && Object.values(project.brainActivities || {}).some(a =>
     a.clientId === brain.clientId && !a.settledAt && a.source === 'planning:' + plan.id)) {
     return { key: 'brain', clientId: brain.clientId, workId: plan.id };
@@ -34,7 +43,7 @@ function schedule(project) {
 
 function received(store, identity, job) {
   const notice = store.state.projects[identity.projectId].resumeWake;
-  if (notice && notice.clientId === identity.clientId && notice.key === bindingKey(identity) && notice.workId === (job.attemptId || job.planningId)) {
+  if (notice && notice.clientId === identity.clientId && notice.key === bindingKey(identity) && notice.workId === (job.attemptId || job.planningId || job.alertId)) {
     store.change(s => { delete s.projects[identity.projectId].resumeWake; });
   }
   return job;

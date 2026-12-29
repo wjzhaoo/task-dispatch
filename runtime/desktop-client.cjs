@@ -47,6 +47,8 @@ async function main() {
   start.bat stage-register --file "阶段JSON" --credential "大脑凭据文件"
   start.bat finish-goal --goal GOAL_ID --summary "验收结果" --credential "大脑凭据文件"
   start.bat finish-project --credential "大脑凭据文件"
+  start.bat recovery-preview --alert-id ALERT --credential "大脑凭据文件"
+  start.bat recover --file "恢复请求.json" --credential "大脑凭据文件"
   start.bat retry --task TASK --reason "原因" --credential "大脑凭据文件"
   start.bat resolve-task --task OLD --replacement NEW --reason "已由替代任务解决" --credential "大脑凭据文件"
 
@@ -66,7 +68,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   const role = connecting ? option('--role',savedCredential?.role||'brain') : undefined;
   if(connecting&&!['brain','worker','reviewer'].includes(role))throw Error('Role must be brain, worker or reviewer');
   // [AI-added] 2026-09-16 21:34
-  const recoveryRequested=args.includes('--recover'),recoveryConfirmed=args.includes('--confirmed-stopped');
+  const recoveryRequested=args.includes('--recover'),recoveryConfirmed=!['recover','retry','stage-resume'].includes(command)&&args.includes('--confirmed-stopped');
   if(recoveryRequested!==recoveryConfirmed)throw Error('Brain recovery requires both --recover and --confirmed-stopped');
   // [AI-added] 2026-09-17 11:46
   const managedRebind=args.includes('--managed-rebind');
@@ -243,6 +245,18 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   if(command==='task-budget') {console.log(JSON.stringify(await call(root,credential,{action:'task-budget',taskId:option('--task'),additionalAttempts:Number(option('--add')),reason:option('--reason')})));return;}
   if(command==='assign') {console.log(JSON.stringify(await call(root,credential,{action:'assign',taskId:option('--task'),workerId:selectedWorker,requiredCapability:capability,retry:args.includes('--retry'),updatePlan:args.includes('--update-plan'),reason:option('--reason')})));return;}
   // [AI-added] 2026-09-21 09:38: Expose guarded brain recovery and contract-management commands.
+  if(command==='recovery-preview') {
+    console.log(JSON.stringify(await call(root,credential,{action:command,alertId:option('--alert-id')},AbortSignal.timeout(180000))));return;
+  }
+  if(command==='recover') {
+    const request=option('--file') ? read(option('--file')) : {
+      alertId:option('--alert-id'),previewId:option('--preview-id'),mode:option('--mode'),reason:option('--reason'),
+      environmentEvidence:option('--environment-evidence'),stopEvidence:option('--stop-evidence'),
+      logPath:option('--log-path'),logEvidence:option('--log-evidence'),eventId:option('--event-id')
+    };
+    if(args.includes('--confirmed-stopped'))request.confirmedStopped=true;
+    console.log(JSON.stringify(await call(root,credential,{...request,action:command},AbortSignal.timeout(180000))));return;
+  }
   if(command==='retry') {console.log(JSON.stringify(await call(root,credential,{action:'retry',taskId:option('--task'),reason:option('--reason'),confirmedStopped:args.includes('--confirmed-stopped'),restartWorker:args.includes('--restart-worker')})));return;}
   if(command==='revise-task') {console.log(JSON.stringify(await call(root,credential,{action:'revise-task',taskId:option('--task'),task:read(option('--file')),reason:option('--reason')})));return;}
   if(command==='resolve-task') {console.log(JSON.stringify(await call(root,credential,{action:'resolve-task',taskId:option('--task'),replacementTaskId:option('--replacement'),reason:option('--reason')})));return;}
@@ -298,7 +312,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     const result = read(option('--file'));
     const usageFile = option('--usage-file');
     console.log(JSON.stringify(await call(root, credential, { action: 'submit', taskId: result.taskId, attemptId: result.attemptId, result, usage: usageFile ? read(usageFile) : undefined })));
-    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, plan-many, closeout, preflight, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
+    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, recovery-preview, recover, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, plan-many, closeout, preflight, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
 }
 if (require.main === module) main().catch(e => { console.error(require('./core/continuation.cjs').detail(e)); process.exitCode = 1; });
 module.exports = { call };

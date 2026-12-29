@@ -38,6 +38,9 @@ for (const retired of ['trae', 'claude-code', 'workbuddy', 'codearts', 'codearts
 const fresh = path.join(temp, 'real package home');
 install({ platforms: ['codex'], home: fresh });
 assert.ok(fs.existsSync(path.join(fresh, '.codex/skills/task-dispatch/references/handoff.md')));
+const recoveryGuide = path.join(fresh, '.codex/skills/task-dispatch/references/recovery.md');
+assert.match(fs.readFileSync(recoveryGuide, 'utf8'), /recovery-preview --alert-id/);
+assert.match(fs.readFileSync(path.join(fresh, '.codex/skills/task-dispatch/SKILL.md'), 'utf8'), /references\/recovery\.md/);
 // [AI-added] 2026-09-14 17:19
 const mimo = path.join(temp, 'mimo home');
 install({ platforms: ['mimo'], home: mimo });

@@ -6,9 +6,11 @@
 
 worker 用独立回执提交执行报告，不维护计划文档。越界提交会退回同一个 worker，scopeRecovery 包含原始和被拒快照、越界文件及精确恢复目标。只纠正本人越界增量，保留原实现，不整文件覆盖他人修改；重新通过范围检查后才生成审核候选。该恢复例外不授予计划编辑权限。连续两轮纠正失败或修改来源不明时停下交给 brain。
 
-brain 收到 kind=scope_attention 时核对阻塞和差异，说明需要处理的事项；用 `scope-ack --task <taskId> --alert-id <alertId>`（带原 brain --credential/--data）确认通知。确认不放行任务，不扩大路径。自动纠正保留每次原始证据；多次失败后由大脑根据通知处置。
+收到 `scope_attention` 或 `task_attention`，大脑先读[任务内故障恢复](recovery.md)。按实际领取的 alertId 做 recovery-preview，再用原凭据 recover。越界增量只交给原执行员按原快照纠正。不要通过重建采纳未经核实的业务改动。scope-ack 只确认收到通知。
 
-除越界退回外，一切 blocked/uncertain 结算（契约冲突、缺失前提、返修超限、运行错误等）都会登记 task_attention 并自动唤醒大脑。大脑收到 kind=task_attention 时先核对 status 中的 attention 与阻塞原因，向用户说明后再处置：`assign --task <id> --retry --reason` 改派重试、管理端 retry、task-budget 追加额度或调整计划；必须实际解决阻塞，使任务脱离 blocked/uncertain，或已登记并注册 supersedes 替代任务后，再用 `attention-ack --task <taskId> --alert-id <alertId>`（带原 brain --credential/--data）结算。不得只报告问题、ack 后 park；服务会拒绝未解决且没有等待事项的确认。确需用户决定时增加 `--wait-reason "具体等待事项"`，管理台持续显示等待用户告警。先执行 assign --retry 再 ack 也合法，ack 幂等；历史版本遗留的未解决确认会重新通知大脑。原因未核实前不盲目重试。等待型（无唤醒）平台会话停止时服务无法主动通知，管理台以 wait_stalled（任务已派发但执行端静默超过 5 分钟）与 connection_silent（执行端静默超过 10 分钟）提示，需人工回原会话核实或重新接入。
+技术故障由大脑直接处理。可按原因改派执行员、补充已有授权内的额度或重建冻结范围。服务完成恢复后会结算对应告警。旧流程仍可在问题解决或已登记并注册 supersedes 替代任务后执行 `attention-ack --task <taskId> --alert-id <alertId>`。确需用户决定时增加 `--wait-reason "具体等待事项"`，记录一次并沿用结论。历史版本的空确认会重新通知。
+
+等待型平台会话停止时服务无法主动通知。管理台以 wait_stalled（派发后静默超过 5 分钟）和 connection_silent（执行端静默超过 10 分钟）提示。先核实进程与回执，静默本身不能证明执行已经停止。
 
 一个项目有一个 brain 和多个独立 worker。worker 编号如 `strong`、`economy`、`tests`；未指定编号的旧 worker 为 `default`。协议角色仍为 brain/worker，编号不改变角色权限。当前每个项目串行修改和审核，不是多个 worker 同时改原目录。
 

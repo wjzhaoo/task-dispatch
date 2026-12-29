@@ -8,7 +8,7 @@ function raise(d,projectId,taskId,message){
   const q=s.projects[projectId]?.tasks[taskId];
   if(!q||!['blocked','uncertain'].includes(q.state))return;
   const wake=!!s.projects[projectId].bindings?.brain?.wake;
-  q.attention={id:id(),message:typeof message==='string'?message.slice(0,2000):'任务需要大脑处理',kind:q.state,createdAt:new Date().toISOString(),wake};
+  q.attention={id:id(),attemptId:q.attempts?.at(-1)?.id,message:typeof message==='string'?message.slice(0,2000):'任务需要大脑处理',kind:q.state,createdAt:new Date().toISOString(),wake};
   if(s.projects[projectId].bindings?.brain?.wake){s.projects[projectId].bindings.brain.armed=true;s.projects[projectId].bindings.brain.armedAt=new Date().toISOString();}
   d.store.event(s,'task_attention',{projectId,taskId,state:q.state,message:q.attention.message,wake});
  });
@@ -28,8 +28,11 @@ function reconcile(d,projectId){
 }
 function job(p){
  const t=Object.values(p.tasks).find(t=>actionable(t,p));
- return t?{kind:'task_attention',projectId:p.id,taskId:t.id,alertId:t.attention.id,role:'brain',cwd:p.workspace,
-  prompt:'项目 '+p.id+' 的任务 '+t.id+' 处于 '+t.attention.kind+' 状态需要大脑处理：'+t.attention.message+'。若有状态不确定的任务，先只读核对进程和回执，在原任务及写入进程确认停止前禁止改动文件或启动其他工作。先 claim 读取状态与相关差异，查清原因并实际处置：使用大脑凭据执行 retry、assign --retry、task-budget、revise-task，或登记带 supersedes 的替代任务。替代任务 accepted 后旧阻塞才可 resolve-task；不得直接伪造 accepted。可安全解决的内部问题应继续处理，不得只报告问题、确认通知后 park。涉及新增用户授权、真实外部调用或费用时向用户求助，原因未核实前不盲目重试。任务脱离 blocked/uncertain，或已登记并注册带 supersedes 的替代任务后，用 attention-ack --task '+t.id+' --alert-id '+t.attention.id+' 结算通知。确实需要等待用户决定时，必须在该命令增加 --wait-reason "具体需要用户决定或提供的事项"，服务会保留等待用户告警；不得把普通确认当作完成处置。'}:null;
+ return t?{kind:'task_attention',projectId:p.id,goalId:t.goalId,taskId:t.id,alertId:t.attention.id,role:'brain',cwd:p.workspace,
+  artifactId:t.artifactId,blockKind:t.blockKind,resumePhase:t.resumePhase,
+  prompt:'任务 '+t.id+' 处于 '+t.attention.kind+' 状态。'+t.attention.message+'。'+require('./brain-jobs.cjs').guidance(t.attention.id)+
+    '恢复成功会结清原告警。仅在确需等待用户决定时执行 attention-ack --task '+t.id+' --alert-id '+t.attention.id+
+    ' --wait-reason "具体冲突项"。保留该编号，收到决定后重新核对并续跑。禁止直接标记 accepted。'}:null;
 }
 function acknowledge(desktop,identity,input){
  if(identity.role!=='brain')throw Error('Only brain can acknowledge task attention');

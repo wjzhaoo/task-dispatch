@@ -73,11 +73,11 @@ worker 在大脑明确的目标、共享契约、允许路径和验收条件内�
 
 收到 scopeRecovery 时，先重读项目规则，对照原始快照、被拒候选和当前差异，仅纠正本人造成的越界内容，保留业务实现与他人改动，不重做任务、不扩大允许路径。仅允许恢复到服务列出的 expected 校验值；无法区分修改来源就返回 blocked。两轮纠正仍失败则交由大脑处理。
 
-worker 的 blocked 回执和一切 blocked/uncertain 结算都会由服务登记 task_attention 并自动唤醒大脑，与 scope_attention 走同一通道；无匹配执行员保持 ready 除外。大脑被唤醒后先核对阻塞原因，再选择 retry/assign --retry、task-budget、在允许边界内调整计划或向用户求助，处置完成后执行 attention-ack 确认通知；确认本身不放行任务。等待型（无唤醒）执行端不主动探测会话存活：管理台以请求静默时长提示 wait_stalled 与 connection_silent，需要人工回原会话核实。
+大脑收到 `task_attention`、`scope_attention` 或 `stage_attention` 时，先读[任务内故障恢复](references/recovery.md)。以实际领取的 alertId 为准，用原大脑凭据执行 `recovery-preview`，核实后执行 `recover` 并检查实际派发或结算。技术故障自行排查，无需用户操作 Web 重置或继续。仅在落实用户明确的硬性要求确有冲突、或缺少必需的外部授权时询问具体事项，沿用已有决定。
 
-大脑是已授权工作流的控制面最高处置者：可用自身凭据执行 retry、assign、task-budget、revise-task，并可登记带 `supersedes` 的替代任务或在替代任务已 accepted 后执行 resolve-task。阶段登记后不可追加成员或改变已执行契约；替代任务不能绕过阶段冻结。上述权限不能绕过用户对真实外部调用、费用、发布或范围扩张的授权，也不能直接把未审核实现改成 accepted，不能在未确认旧进程停止时清除 uncertain。
+大脑在当前已授权目标内负责故障处置。计划整体获批后，自己制定的路径和执行细节仍可调整。用 `userConstraints` 保存用户要求原文及出处，`taskLogPath` 指明本任务日志。只新增可核实记录时核对调度事件后直接续审。需改代码则重派执行员，仅审核环境恢复时才重审原提交。不得跳过初审、终审，扩大外部授权或清除人工暂停。
 
-计划与任务契约分层管理：大脑可随时更新 `docs/plans/` 与 `.task-dispatch/plan.md`，这些控制面变化记录为 controlDrift，不应让业务候选 stale；尚未产生 attempt 的 ready 任务在项目暂停且阶段空闲时可用 revise-task 显式修订并递增 contractRevision。任务一旦产生 attempt，其 instructions、acceptance、allowedPaths 和 dependsOn 即冻结；阶段内需要改变已执行契约时，先上报大脑明确处理；若必须重新规划，需核实执行已停止，通过管理台整体重置阶段，保留重置审计，再登记新计划。阶段外替代旧 blocked 任务可创建新 ID，并用 `supersedes` + `supersedeReason` 明确关联。替代任务 accepted 后旧任务进入 resolved（管理端显示“已由后续任务解决”），保留原失败与替代证据，不伪装成 accepted。
+任务产生尝试后保留旧契约。确需修改已冻结的指令或路径时，大脑通过 `recover` 的 `rebuild` 模式生成新阶段和轮次，保留旧证据、已用次数和自定上限。未开工的 ready 成员仍可在暂停且空闲时用 revise-task 修订。控制文档 `docs/plans/` 和 `.task-dispatch/plan.md` 由大脑维护。阶段外可以 `supersedes` 和 `supersedeReason` 关联替代任务，替代任务通过后旧任务进入 resolved，保留原失败记录。执行员改派、预算及越界纠正见[多执行员接入](references/workers.md)。
 
 首次生成任务单或审核结果时，读取 [任务与验收模板](references/handoff.md)，只填对当前工作有用的字段。
 

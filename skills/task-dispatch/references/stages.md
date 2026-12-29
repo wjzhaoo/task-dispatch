@@ -80,7 +80,9 @@ node "<客户端脚本>" stage-submit --file "<终审JSON>" --credential "<大�
 
 ## 异常
 
-任务 blocked、uncertain、额度不足或 reviewer 离线会通知大脑。优先处理 task_attention / scope_attention 中的具体问题，必要时 retry、改派或补充额度，再调用 `stage-resume --round <roundId>`。不因等待时间长撤销已领取审核。准备终审中断时，只有核实验证子进程已停止后才加 `--confirmed-stopped` 恢复；已领取的终审保留所有权，不能重放。
+故障处置见[任务内故障恢复](recovery.md)。大脑按领取的 alertId 用 recovery-preview 核对当前目标、阶段和契约。仅任务日志新增可核实条目时，approve-log 保留已通过初审，整阶段仍须终审。审核环境恢复后可原位续跑。需要变更冻结范围时，大脑用 rebuild 建立新版本，原轮次保留作审计。终审 needs_fix 继续按上面的补修流程处理。
+
+旧命令 `stage-resume --round <roundId>` 可恢复空闲且无人领取的阻塞阶段。准备终审中断时先核实验证子进程已停止，再加 `--confirmed-stopped`。已经领取的终审保留所有权。若提交时才发现任务日志新增，用本次 attemptId 作为预览的 alertId 核实后续交原回执。
 
 首轮自检按验收条件覆盖正常、边界、失败恢复及关联回归。对多步操作，检查中途失败时的残留状态和重试。执行员在 checks 记录实际结果，未验证项写入 unverified。初审独立复核并集中列出已确认的问题，证据不足不得通过。
 
@@ -88,4 +90,4 @@ node "<客户端脚本>" stage-submit --file "<终审JSON>" --credential "<大�
 
 小脑按原契约返修无需改阶段计划；需要改变已执行契约时不能直接 revise-task。应向大脑报告具体阻塞，不擅自改约定。Web 目标项目的任务和阶段均属于当前 goalId，禁止混入其他目标。阶段不是空队列判定：大脑确认当前目标的全部验收与阶段终审通过，任务结算完成后执行 `finish-goal --goal <goalId> --summary <验收摘要>`，再 resume 处理后续目标或待命。finish-project 是独立的整个项目结束操作，不能跳过未完成目标；非目标项目仍在所有任务验收后 finish-project。
 
-大脑确需修订尚未执行的阶段成员时，先暂停项目并等待空闲边界，再调用 revise-task，填写原因；服务记录旧契约并更新阶段契约摘要。小脑、执行员无此权限；已执行任务仍不可改写契约。
+大脑确需修订尚未执行的阶段成员时，先暂停项目并等待空闲边界，再调用 revise-task，填写原因；服务记录旧契约并更新阶段契约摘要。小脑和执行员无此权限。已执行任务的旧契约不原地改写。

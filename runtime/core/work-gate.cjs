@@ -86,18 +86,21 @@ class WorkGate {
     if(!this.matches(record,this.owner.projectId) || record.token!==this.owner.token ||
         read(this.d.store.lock).owner!==this.d.store.owner)throw Error('文件操作归属已变化，请先核实原任务');
   }
-  recover() {
+  recover(reconcile) {
     const record=optional(this.file);
     if (record?.root===this.root && optional(path.join(this.index,'managed-host.json'))?.writing)
       throw Error('旧宿主写操作尚未确认结束，禁止抢占或恢复');
-    const live=Object.values(this.d.store.state.projects).filter(outstanding);
-    if(live.length>1)throw Error('多个项目仍有未结算的旧任务，请先核实旧进程，禁止并行恢复');
     if(record && record.root===this.root) {
       if(!this.matches(record,record.projectId))throw Error('文件操作归属不明，无法恢复');
       this.owner=record;
       this.verify();
-      this.refresh();
     }
+    // Reconcile committed resets only after checking the previous host
+    // writer and lock owner, before counting stale activities as live work.
+    reconcile?.();
+    const live=Object.values(this.d.store.state.projects).filter(outstanding);
+    if(live.length>1)throw Error('多个项目仍有未结算的旧任务，请先核实旧进程，禁止并行恢复');
+    this.refresh();
     if(live.length)this.require(live[0].id);
   }
   refresh() {

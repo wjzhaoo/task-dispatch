@@ -71,6 +71,8 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
         if (v.action === 'assign') return reply(200,desktop.assign(identity,v));
         if (v.action === 'task-budget') return reply(200,desktop.taskBudget(identity,v));
         // [AI-added] 2026-09-21 09:38: Brain-authenticated recovery actions avoid administrator-token workarounds.
+        if (v.action === 'recovery-preview') return reply(200,desktop.recoveryPreview(identity,v));
+        if (v.action === 'recover') return reply(200,desktop.recover(identity,v));
         if (v.action === 'retry') return reply(200,desktop.retry(identity,v));
         if (v.action === 'revise-task') return reply(200,desktop.reviseTask(identity,v));
         if (v.action === 'resolve-task') return reply(200,desktop.resolveTask(identity,v));

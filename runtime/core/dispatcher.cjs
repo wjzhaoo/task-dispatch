@@ -11,6 +11,7 @@ const snapshotApi = require('./snapshot.cjs');
 const { name, nonempty, parseResult, prompt } = require('./contracts.cjs');
 // [AI-added] 2026-09-21 09:38: Resolved replacement tasks are terminal without pretending the original task passed review.
 const taskState = require('./task-state.cjs');
+const constraints = require('./constraints.cjs');
 
 function taskReferences(project, startId, targetId, field = 'dependsOn', seen = new Set()) {
   if (seen.has(startId)) return false;
@@ -62,6 +63,7 @@ class Dispatcher {
   }
   #registerTask(projectId, input) {
     name(input.id); validatePaths(input.allowedPaths);
+    const declarations = constraints.declarations(input);
     const supersedes = replacementInput(input);
     const maxAttempts = attempts.limit(input.maxAttempts ?? attempts.DEFAULT_LIMIT);
     if(input.workerId!==undefined)validateWorkerId(input.workerId);
@@ -90,7 +92,9 @@ class Dispatcher {
         if (Object.values(p.tasks).some(task => task.supersedes?.includes(targetId) && !taskState.terminal(task))) throw Error('Blocked task already has an unfinished replacement: ' + targetId);
         if (deps.includes(targetId) || deps.some(dep => taskReferences(p, dep, targetId))) throw Error('Replacement task cannot depend on the blocked task it supersedes: ' + targetId);
       }
+      constraints.checkScope(p,{goalId},input.allowedPaths,declarations.userConstraints);
       p.tasks[input.id] = { id: input.id, title: input.title, instructions: input.instructions, acceptance: input.acceptance, allowedPaths: input.allowedPaths, dependsOn: deps,
+        ...declarations,
         ...(goalId ? { goalId } : {}),
         ...(supersedes.length ? { supersedes, supersedeReason: input.supersedeReason.trim() } : {}),
         state: 'ready', repairs: 0, sessions: {}, attempts: [], findings: [] };
@@ -183,10 +187,15 @@ class Dispatcher {
   // [AI-added] 2026-09-17 11:46
   assertReviewWorkspace(p,t,snapshotPolicy,stage) {
     const candidate=loadSnapshot(this.artifacts,t.artifactId),live=manifest(p.workspace,snapshotPolicy),changed=difference(candidate.files,live);
+    try {
+      require('./log-recovery.cjs').check(this,p,p.reviewStages?.[t.roundId],candidate,{files:live},
+        'Candidate is stale; live workspace differs from candidate');
+    } catch(error) {
+      error.reviewDrift = true;
+      throw error;
+    }
     if(!changed.length)return;
-    const control=require('./scope-recovery.cjs').controlFile,business=changed.filter(file=>!control(file));
-    if(business.length)throw Error('Candidate is stale; live workspace differs from candidate: '+business.join(', '));
-    const signature=sha(JSON.stringify({artifactHash:t.artifactHash,changed}));
+    const signature=sha(JSON.stringify({artifactHash:t.artifactHash,changed:changed.map(file=>[file,live[file]])}));
     if(t.controlDrift?.at(-1)?.signature===signature)return;
     this.store.change(s=>{const q=s.projects[p.id].tasks[t.id];q.controlDrift||=[];q.controlDrift.push({at:new Date().toISOString(),stage,signature,paths:changed});this.store.event(s,'review_control_drift_accepted',{projectId:p.id,taskId:t.id,summary:changed.join(', ')});});
   }
@@ -224,6 +233,7 @@ class Dispatcher {
         if (Object.values(p.tasks).some(task => task.id !== taskId && task.supersedes?.includes(targetId) && !taskState.terminal(task))) throw Error('Blocked task already has an unfinished replacement: ' + targetId);
         if (deps.includes(targetId) || deps.some(dep => taskReferences(p, dep, targetId))) throw Error('Replacement task cannot depend on the blocked task it supersedes: ' + targetId);
       }
+      constraints.checkScope(p,t,input.allowedPaths);
       t.instructionHistory ||= [];
       t.instructionHistory.push({ contractRevision: t.contractRevision, title: t.title, instructions: t.instructions, acceptance: t.acceptance,
         allowedPaths: t.allowedPaths, dependsOn: t.dependsOn || [], supersedes: t.supersedes || [], supersedeReason: t.supersedeReason || null,
@@ -249,15 +259,28 @@ class Dispatcher {
     return { ok: true, duplicate, taskId, replacementTaskId };
   }
   retry(projectId, taskId, confirmedStopped, restartWorker = false, reason = null) {
+    if (this.store.state.projects[projectId]?.recovery && !this.store.batching) throw Error('Recovery already queued');
     if (this.active.has(projectId)) throw Error('Project still running');
     this.store.change(s => {
       const p = s.projects[projectId], t = p?.tasks[taskId];
       if (!t || !['blocked', 'uncertain'].includes(t.state)) throw Error('Task is not blocked/uncertain');
       if (t.state === 'uncertain' && confirmedStopped !== true) throw Error('Confirm old agent/background processes have stopped before retry');
       t.state = !restartWorker && t.resumePhase === 'brain' && t.artifactId ? 'review_ready' : 'ready';
-      t.error = null; t.blockKind = null; t.repairs = 0;
+      t.error = null; t.blockKind = null;
+      if (restartWorker || !p.recovery) t.repairs = 0;
+      delete t.reviewDrift;
       // [AI-added] 2026-09-19: An explicit retry settles the outstanding brain attention; a later ack stays idempotent.
-      if (t.attention) t.attention.acknowledged = true;
+      if (t.attention && !t.attention.resolvedAt) {
+        t.attention.acknowledged = true;
+        t.attention.resolvedAt = new Date().toISOString();
+        delete t.attention.waitReason;
+        delete t.attention.remediationTaskId;
+        this.store.event(s,'task_attention_resolved',{projectId,taskId,alertId:t.attention.id});
+      }
+      if (t.scopeAlert && !t.scopeAlert.resolvedAt)
+        Object.assign(t.scopeAlert,{acknowledged:true,resolvedAt:new Date().toISOString()});
+      const activities = require('./brain-activities.cjs');
+      activities.finishSources(this.store, s, p, activities.taskSources([t]), 'operator_retry');
       this.store.event(s, 'operator_retry', { projectId, taskId, ...(reason ? { reason } : {}) });
     });
   }
@@ -310,7 +333,9 @@ class Dispatcher {
     }
   }
   recover() {
-    this.work.recover();
+    this.work.recover(()=>{
+      for (const p of Object.values(this.store.state.projects)) require('./lifecycle.cjs').recoverActivities(this.store, p);
+    });
     require('./stage-review.cjs').recover(this);
     for (const p of Object.values(this.store.state.projects)) for (const t of Object.values(p.tasks)) {
       // [AI-added] 2026-09-22 09:20: A committed blocked verdict can still lack its separate alert write.
@@ -342,12 +367,13 @@ class Dispatcher {
       return parseResult(receipt.text,{projectId,taskId,role:'reviewer',attemptId:attempt.id,artifactId:attempt.artifactId});
     } catch { return null; }
   }
-  block(projectId, taskId, runId, state, error) {
+  block(projectId, taskId, runId, state, error, reviewDriftHash) {
     let applied = false;
     this.store.change(s => {
       const t = s.projects[projectId].tasks[taskId], run = t.attempts.at(-1);
       if (run.id !== runId || run.settled) return;
       applied = true;
+      if (reviewDriftHash) { t.reviewDrift = true; run.reviewDriftHash = reviewDriftHash; }
       t.state = state; t.error = error; t.resumePhase = run.role==='reviewer'?'brain':run.role; run.settled = true; run.settledAt = new Date().toISOString(); run.outcome = state;
       restoreStandby(s.projects[projectId], bindingKey(run), run.claimedBy);
       this.store.event(s, state, { projectId, taskId, attemptId: runId, error });
@@ -379,7 +405,7 @@ class Dispatcher {
         this.store.change(s => {
           const task = s.projects[projectId].tasks[taskId];
           task.artifactId = candidate.id; task.artifactHash = candidate.hash; task.changedFiles = changed; task.workerReport = result;
-          delete task.preReview; delete task.stageHeld;
+          delete task.preReview; delete task.stageHeld; delete task.recoveryGuidance;
           task.snapshotPolicy = run.snapshotPolicy;
           delete task.scopeRecovery;
           task.state = result.status === 'blocked' ? 'blocked' : 'review_ready';
@@ -411,6 +437,7 @@ class Dispatcher {
           task.attempts.at(-1).decision = {
             verdict:result.verdict, findings:result.findings.map(({key,message})=>({key,message}))
           };
+          delete task.reviewDrift;
           task.preReview=result;
           require('./stage-review.cjs').held(s.projects[projectId],task,run,result);
           if (result.verdict === 'pass') task.state = 'review_ready';
@@ -433,13 +460,14 @@ class Dispatcher {
     } catch (e) {
       // [AI-added] 2026-09-22 09:20: Storage errors are not business verdicts.
       if(e instanceof StorageWriteError){this.deferSettlement(projectId,taskId,runId,e);return false;}
-      try{this.block(projectId, taskId, runId, 'blocked', e.message);if(run.scopeRecovery)require('./scope-recovery.cjs').alert(this,p,t,e.message);}
+      try{this.block(projectId, taskId, runId, 'blocked', e.message, e.reviewDrift && sha(JSON.stringify(receipt)));if(run.scopeRecovery)require('./scope-recovery.cjs').alert(this,p,t,e.message);}
       catch(writeError){if(!(writeError instanceof StorageWriteError))throw writeError;this.deferSettlement(projectId,taskId,runId,writeError);}
       return false;
     }
   }
   tick() {
-    if (this.stopping) return;
+    // Nested recovery steps commit together. Start work only after the durable write.
+    if (this.stopping || this.store.batching) return;
     this.work.refresh();
     if (this.pendingSettlements.size && !this.work.enter(this.pendingSettlements.values().next().value.projectId)) return;
     // [AI-added] 2026-09-22 09:20: Recover before dispatch; exhausted entries require intervention.
@@ -447,9 +475,15 @@ class Dispatcher {
     if(this.pendingSettlements.size)return;
     if (this.storageBlocked || this.work.hostWrites) return;
     for (const p of Object.values(this.store.state.projects)) require('./goals.cjs').reconcile(this, p.id);
-    for (const p of Object.values(this.store.state.projects)) {
-      if (p.archivedAt) continue;
-      require('./handover.cjs').finish(this,p.id);
+    for (const projectId of Object.keys(this.store.state.projects)) {
+      if (this.store.state.projects[projectId].archivedAt) continue;
+      require('./handover.cjs').finish(this,projectId);
+      if (this.store.state.projects[projectId].recovery) {
+        require('./recovery.cjs').advance(this,projectId);
+        if (this.store.state.projects[projectId].recovery) continue;
+        require('./goals.cjs').reconcile(this,projectId);
+      }
+      const p = this.store.state.projects[projectId];
       require('./planning.cjs').reconcile(this.store,p.id);
       if (this.active.size >= (this.config.maxConcurrent || 2)) break;
       if (p.paused || p.completedAt || this.active.has(p.id)) continue;
@@ -546,7 +580,7 @@ class Dispatcher {
         if (!validationConfig) reviewManifest = snapshotApi.reviewEvidence(cwd, run.reviewPolicy,reviewManifest);
       }
     } catch (e) {
-      this.store.change(s => { const task = s.projects[projectId].tasks[taskId]; task.state = 'blocked'; task.error = e.message; task.resumePhase = role==='reviewer'?'brain':role; });
+      this.store.change(s => { const task = s.projects[projectId].tasks[taskId]; task.state = 'blocked'; task.error = e.message; task.resumePhase = role==='reviewer'?'brain':role; if(e.reviewDrift)task.reviewDrift=true; });
       // [AI-added] 2026-09-19: The attempt was never recorded, so block() cannot fire; escalate directly.
       require('./brain-attention.cjs').raise(this, projectId, taskId, e.message);
       return;

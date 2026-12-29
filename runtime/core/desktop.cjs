@@ -123,6 +123,7 @@ class Desktop {
     this.assertBinding(identity);
     if(identity.role!=='brain')throw Error('Only brain can assign workers');
     const p=this.store.state.projects[identity.projectId],t=p.tasks[input.taskId];
+    if(p.recovery)throw Error('Recovery already queued');
     if(t?.scopeRecovery)throw Error('Scope correction must return to original worker');
     const workerId=validateWorkerId(input.workerId);
     if(input.requiredCapability!==undefined)validateWorkerId(input.requiredCapability);
@@ -148,12 +149,19 @@ class Desktop {
     this.d.tick();return {ok:true,maxAttempts:this.store.state.projects[identity.projectId].tasks[input.taskId].maxAttempts};
   }
   // [AI-added] 2026-09-21 09:38: Brain credentials can settle workflow control-plane blocks without borrowing the administrator token.
+  recoveryPreview(identity,input) { return require('./recovery.cjs').preview(this,identity,input); }
+  recover(identity,input) { return require('./recovery.cjs').recover(this,identity,input); }
   retry(identity,input) {
     this.assertBinding(identity);
     if(identity.role!=='brain')throw Error('Only brain can retry tasks');
     if(typeof input.reason!=='string'||!input.reason.trim())throw Error('Retry reason required');
-    this.d.retry(identity.projectId,input.taskId,input.confirmedStopped===true,input.restartWorker===true,input.reason.trim());
-    this.d.tick();return {ok:true,state:this.store.state.projects[identity.projectId].tasks[input.taskId].state};
+    const p=this.store.state.projects[identity.projectId], task=p.tasks[input.taskId];
+    const worker=input.restartWorker===true || task?.blockKind==='review';
+    this.d.retry(p.id,input.taskId,input.confirmedStopped===true,worker,input.reason.trim());
+    this.d.tick();
+    const current=this.store.state.projects[p.id].tasks[input.taskId];
+    return {ok:true,state:current.state,nextRole:worker || task.resumePhase!=='brain' || !task.artifactId ? 'worker':'reviewer',
+      previousArtifactId:task.artifactId,attemptId:current.attempts.find(a=>!a.settled)?.id};
   }
   reviseTask(identity,input) {
     this.assertBinding(identity);
@@ -175,11 +183,11 @@ class Desktop {
     if (dispatch) this.d.tick();
     if(this.d.pendingSettlements.size)return null;
     const p = this.store.state.projects[identity.projectId];
-    if (p.paused || p.completedAt || require('./startup.cjs').waiting(p)) return null;
+    if (p.paused || p.completedAt || p.recovery || require('./startup.cjs').waiting(p)) return null;
     if(identity.role==='brain' && require('./work-gate.cjs').taskExecuting(p))return null;
-    const hasAttention=identity.role==='brain'&&(require('./scope-recovery.cjs').job(p)||require('./brain-attention.cjs').job(p));
+    const alert=identity.role==='brain'&&require('./brain-jobs.cjs').attention(p);
     const resumed = job => require('./resume-wake.cjs').received(this.store, identity, job);
-    const batchJob=hasAttention?null:require('./stage-review.cjs').claim(this,identity);if(batchJob)return resumed(batchJob);
+    const batchJob=alert?null:require('./stage-review.cjs').claim(this,identity);if(batchJob)return resumed(batchJob);
     for (const t of Object.values(p.tasks)) {
       const r = t.attempts.at(-1);
       if (!r || r.settled || !r.delivery || r.role !== identity.role || !['running','reviewing'].includes(t.state)) continue;
@@ -200,15 +208,15 @@ class Desktop {
       const current=this.store.state.projects[p.id];
       // [AI-added] 2026-09-14 22:53
       const withParkHint=job=>current.bindings?.brain?.wake
-        ? {...job,prompt:job.prompt+'\n\n自动唤醒后续步骤：实际调用终端工具执行本待办要求的 '+(job.kind==='planning'?(current.goals?'stage-register（提交完整计划）、finish-goal（完成当前目标）或 closeout（记录具体阻塞）':'stage-register（提交完整计划）或 closeout（记录具体阻塞）'):job.kind==='task_attention'?'实际解决阻塞后 attention-ack；确需用户决定时 attention-ack --wait-reason <具体等待事项>':'scope-ack')+'。按提交回执继续：nextAction:claim 时领取待办，parked:true 时结束本回合。回执未给出下一步或要求 park 时，用本端已有凭据实际执行 park，处理返回的 job。操作失败时报告具体原因。'}
+        ? {...job,prompt:job.prompt+'\n\n自动唤醒后续步骤：实际调用终端工具执行本待办要求的 '+(job.kind==='planning'?(current.goals?'stage-register（提交完整计划）、finish-goal（完成当前目标）或 closeout（记录具体阻塞）':'stage-register（提交完整计划）或 closeout（记录具体阻塞）'):'recovery-preview 和 recover，处置后核对 status.recovery')+'。按提交回执继续：nextAction:claim 时领取待办，parked:true 时结束本回合。回执未给出下一步或要求 park 时，用本端已有凭据实际执行 park，处理返回的 job。操作失败时报告具体原因。'}
         : job;
-      const scope=require('./scope-recovery.cjs').job(current);
-      // [AI-added] 2026-09-14 22:53
-      if(scope){if(!this.d.work.enter(p.id))return null;require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','scope:'+scope.alertId);return withParkHint(scope);}
-      // [AI-added] 2026-09-19: Attention bypasses the in-flight gate; a task that is itself
-      // uncertain would otherwise make its own attention permanently unclaimable.
-      const attention=require('./brain-attention.cjs').job(current);
-      if(attention){if(!this.d.work.enter(p.id))return null;require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting','attention:'+attention.alertId);return withParkHint(attention);}
+      // An uncertain task must be able to claim its own troubleshooting job.
+      if(alert){
+        if(!this.d.work.enter(p.id))return null;
+        const prefix=alert.kind==='scope_attention'?'scope:':'attention:';
+        require('./brain-activities.cjs').autoStart(this,identity,'troubleshooting',prefix+alert.alertId);
+        return resumed(withParkHint(alert));
+      }
       if(Object.values(current.tasks).some(t=>['running','reviewing','uncertain'].includes(t.state)))return null;
       const planning=require('./planning.cjs').job(current);
       if(planning){
@@ -234,6 +242,7 @@ class Desktop {
       wakeEnabled: !!p.bindings?.[bindingKey(identity)]?.wake,
       dispatch:require('./maintenance.cjs').dispatchStatus(this.d,p.id),
       storageRecovery:this.d.settlementStatus(p.id),
+      ...(identity.role==='brain' ? {recovery:require('./recovery.cjs').status(this.d,p)} : {}),
       ...(compact ? {compact:true,taskCount:Object.keys(p.tasks).length,
         reviewStages:{mode:'stage',rounds:Object.values(p.reviewStages||{}).filter(b=>!require('./stage-review.cjs').ended(b))
           .map(({id,stageId,state,error,goalId})=>({id,stageId,state,error,goalId}))}
@@ -252,6 +261,7 @@ class Desktop {
       boundRoles: Object.keys(p.bindings || {}),
       tasks: Object.values(p.tasks).filter(t => !compact || ['blocked','uncertain','running','reviewing'].includes(t.state) || t.scopeRecovery || (t.scopeAlert&&!t.scopeAlert.acknowledged) ||
         (t.attention&&!t.attention.acknowledged) || (['ready','review_ready'].includes(t.state) && attempts.exhausted(t))).map(t => ({ id: t.id, goalId: t.goalId, title: t.title, state: t.state, dependsOn: t.dependsOn || [], supersedes:t.supersedes||[],resolution:t.resolution||null,contractRevision:t.contractRevision,stageId:t.stageId,roundId:t.roundId,stageHeld:!!t.stageHeld,
+        artifactId:t.artifactId,blockKind:t.blockKind,resumePhase:t.resumePhase,
         error: t.error || null, scopeReturns:t.scopeReturns||0,scopeRecoveryPaths:t.scopeRecovery?.targets.map(x=>x.path),scopeAlert:t.scopeAlert||null, attention:t.attention||null, plannedWorkerId:t.plannedWorkerId,currentWorkerId:t.currentWorkerId,plannedRequiredCapability:t.plannedRequiredCapability,attemptCounts:attempts.counts(t),maxAttempts:t.maxAttempts,budgetExhausted:attempts.exhausted(t),requiredCapability:t.requiredCapability,waitingForWorker:t.state==='ready'&&!matches(p,t) })) };
   }
   finishProject(identity) {
@@ -268,7 +278,7 @@ class Desktop {
     const p = this.store.state.projects[identity.projectId], binding = p.bindings?.[bindingKey(identity)];
     if (binding?.clientId !== identity.clientId || !binding.wake || !binding.armed || binding.continuationError || this.d.pendingSettlements.size) return step;
     if (step.nextAction === 'attention') return { ...step, parked: true, nextInstruction: step.nextInstruction + ' 本会话已登记待命。' };
-    if (step.nextAction === 'park' && identity.role === 'brain' && (require('./scope-recovery.cjs').job(p) || require('./brain-attention.cjs').job(p) || require('./stage-review.cjs').job(p))) {
+    if (!p.recovery && step.nextAction === 'park' && identity.role === 'brain' && require('./brain-jobs.cjs').next(p)) {
       return {nextAction:'claim',nextInstruction:'仍有大脑待办，实际调用 claim 继续处理。'};
     }
     if (step.nextAction === 'park') return { nextAction: 'standby', parked: true, nextInstruction: '本会话已登记待命，可以结束本回合。有新工作时服务会自动唤醒。' };
@@ -281,6 +291,12 @@ class Desktop {
     if(p.completedAt)return {completed:true,nextAction:'stop',nextInstruction:'整个项目已结束，结束回合，不再 wait/park。'};
     const binding = p.bindings?.[bindingKey(identity)];
     if(p.paused && !binding?.wake && binding?.provider && require('./platforms.cjs').continuationMode(binding.provider)==='wait') return {...require('./wait-policy.cjs').step(),paused:true};
+    if(!p.paused && identity.role!=='brain' && ['blocked','uncertain'].includes(task?.state) && (task.attention || task.scopeAlert)) {
+      const message='阻塞已交给大脑处理。保留本端待命，等待新的正式派发，不自行重试。';
+      if(binding?.wake)return {nextAction:'attention',nextInstruction:message};
+      const step=require('./wait-policy.cjs').step();
+      return {...step,nextInstruction:message+step.nextInstruction};
+    }
     if(p.paused || ['blocked','uncertain'].includes(task?.state) || (['ready','review_ready'].includes(task?.state) && attempts.exhausted(task)))return {nextAction:'attention',nextInstruction:'项目暂停、任务阻塞或尝试额度耗尽。报告实际原因，不声称已完成，不循环重试。'};
     if(identity.role==='brain' && p.planning?.state==='pending')return {nextAction:'claim',nextInstruction:p.goals?'实际调用 claim 领取当前目标的规划或收尾；达到验收要求后 finish-goal --goal <当前目标 ID> --summary <验收摘要>，不要结束整个项目。':'实际调用 claim 领取阶段收尾待办并处理；全部任务已通过则按已有授权调用管理端结束项目，不能虚构下一任务。'};
     if(p.bindings?.[bindingKey(identity)]?.wake)return {nextAction:'park',nextInstruction:'实际调用 park。返回 job 继续处理；只有 parked:true 或 completed:true 才结束回合。不要 wait，不把 submit 成功当作已挂起。'};
@@ -374,6 +390,8 @@ class Desktop {
       if (JSON.stringify(old.dependsOn) !== JSON.stringify(task.dependsOn || [])) throw Error('Conflicting dependencies');
       if (JSON.stringify(old.supersedes||[]) !== JSON.stringify(task.supersedes||[]) || (old.supersedeReason||null)!==(task.supersedeReason||null)) throw Error('Conflicting replacement relationship');
       if (old.plannedWorkerId !== (task.workerId||'default') || old.plannedRequiredCapability !== (task.requiredCapability??null)) throw Error('Conflicting worker assignment');
+      const declared = require('./constraints.cjs').declarations(task);
+      if (old.taskLogPath !== declared.taskLogPath || JSON.stringify(old.userConstraints) !== JSON.stringify(declared.userConstraints)) throw Error('Conflicting task constraint source or log path');
       if (old.validationProfile !== task.validationProfile) throw Error('Conflicting validation profile');
       return { id, duplicate:true };
     }

@@ -16,7 +16,7 @@ const authorizedResults=(f,paths)=>paths.some(p=>/^docs\/worker-results\/[^/]+\/
 const writable=(f,paths,taskId)=>allowed(f,paths)&&!planFile(f)&&(!/^docs\/worker-results\//i.test(f)||authorizedResults(f,paths)||!!taskId&&f.startsWith('docs/worker-results/'+taskId+'/'));
 const same=(a,b)=>JSON.stringify(a??null)===JSON.stringify(b??null);
 function alert(d,p,t,message){
- d.store.change(s=>{const q=s.projects[p.id].tasks[t.id];q.state='blocked';q.error=message;q.resumePhase='worker';q.scopeAlert={id:id(),message,createdAt:new Date().toISOString()};if(s.projects[p.id].bindings?.brain?.wake){s.projects[p.id].bindings.brain.armed=true;s.projects[p.id].bindings.brain.armedAt=new Date().toISOString();}d.store.event(s,'scope_attention',{projectId:p.id,taskId:t.id,message});});
+ d.store.change(s=>{const q=s.projects[p.id].tasks[t.id];q.state='blocked';q.error=message;q.resumePhase='worker';q.scopeAlert={id:id(),attemptId:q.attempts?.at(-1)?.id,message,createdAt:new Date().toISOString()};if(s.projects[p.id].bindings?.brain?.wake){s.projects[p.id].bindings.brain.armed=true;s.projects[p.id].bindings.brain.armedAt=new Date().toISOString();}d.store.event(s,'scope_attention',{projectId:p.id,taskId:t.id,message});});
 }
 function queue(d,p,t,run,candidate,result,receipt,targets){
  const current=manifest(p.workspace,run.snapshotPolicy);
@@ -51,7 +51,12 @@ function check(d,p,t,run,candidate,result,receipt){
  // [AI-added] 2026-09-14 20:03
  return {changed:difference(original.files,candidate.files).filter(f=>!ignored(f,run.snapshotPolicy)&&writable(f,t.allowedPaths,t.id))};
 }
-function job(p){const t=Object.values(p.tasks).find(t=>t.scopeAlert&&!t.scopeAlert.acknowledged);return t?{kind:'scope_attention',projectId:p.id,taskId:t.id,alertId:t.scopeAlert.id,role:'brain',cwd:p.workspace,prompt:'越界纠正需要处理：'+t.scopeAlert.message+'。先查看状态和差异，向用户说明具体阻塞，不放宽 worker 对计划的编辑权限。处理或记录需要用户决定的事项后，用 scope-ack 确认已收到通知；确认不会放行任务。'}:null;}
+function job(p){
+ const t=Object.values(p.tasks).find(t=>t.scopeAlert&&!t.scopeAlert.acknowledged);
+ return t?{kind:'scope_attention',projectId:p.id,goalId:t.goalId,taskId:t.id,alertId:t.scopeAlert.id,role:'brain',cwd:p.workspace,
+   prompt:'越界纠正需要处理。'+t.scopeAlert.message+'。'+require('./brain-jobs.cjs').guidance(t.scopeAlert.id)+
+     '已有越界增量只交原执行员纠正，不扩大其计划编辑权限。scope-ack 仅确认通知，不能代替实际恢复。'}:null;
+}
 function acknowledge(desktop,identity,input){if(identity.role!=='brain')throw Error('Only brain can acknowledge scope alerts');const t=desktop.store.state.projects[identity.projectId].tasks[input.taskId];if(t?.scopeAlert?.id!==input.alertId)throw Error('Stale scope alert');desktop.store.change(s=>{s.projects[identity.projectId].tasks[t.id].scopeAlert.acknowledged=true;});return {ok:true};}
 // [AI-added] 2026-09-17 11:46
 module.exports={authorityFile,planFile,controlFile,writable,check,alert,job,acknowledge};

@@ -21,7 +21,7 @@ connect 自动完成真实会话核验、注册、续接配置和待命，返回
 - 以最外层 `nextAction` 为准。若为 `setup-peers`，按回执补齐缺少的团队配置或成员邀请。不能因内层 `standby` 或 `parked:true` 跳过此步。
 - `nextAction:standby` 且 `parked:true` 表示已待命，结束本回合，无需额外 status、park 或 resume。
 - `nextAction:wait`：实际执行 `resume --seconds 60`，由本地进程阻塞等待；宿主工具超时至少 90 秒。有进程会话 ID 就续等原进程，不重复启动等待。
-- `nextAction:attention`：展示具体错误，只补缺项，不循环重试。
+- 收到故障待办后，大脑按[任务内故障恢复](recovery.md)处置。`resume` 负责续接桌面会话，`recover` 负责当前告警。`nextAction:attention` 时核对具体原因及可继续条件，不循环重试。
 - `completed:true`：项目已结束，停止协作。用户明确继续原项目时，由大脑 `connect --continue` 重新打开。
 
 ```powershell
