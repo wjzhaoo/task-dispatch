@@ -1,4 +1,4 @@
-import { boardMarkup, buildBoard, renderBoard, renderProgress, progressMeter, matchesTask, endpointName, statusTone, taskStatus, taskSpan, elapsedNode, tickElapsed, taskProgress, reportText } from './task-board.mjs';
+import { boardMarkup, buildBoard, renderBoard, renderProgress, progressMeter, tickEstimates, matchesTask, endpointName, statusTone, taskStatus, taskSpan, elapsedNode, tickElapsed, taskProgress, reportText } from './task-board.mjs';
 import { openCreateTask, openTeamSettings, renderTeam, commandTarget, rebindStatus } from './project-setup.mjs';
 import { commandLabels, lifecycleActions, needsDialog, retryChoice, submitLabel, buildCommand } from './command-policy.mjs';
 // [AI-added] 2026-09-19 00:25: Unified single-port console SPA. Home view renders the system project catalog; project view talks to the owning service through the catalog gateway (/catalog/api/p/<key>/*). Text-only rendering; authenticated same-origin monitoring and controls.
@@ -151,7 +151,10 @@ async function loadHome() {
       $('empty-home').hidden = projects.length > 0;
     }
     banner('');
-  } catch (e) { if (home === $('cards')) banner(e.message); }
+    tickEstimates(home, Date.now(), true);
+  } catch (e) {
+    if (home === $('cards')) { tickEstimates(home, Date.now(), false); banner(e.message); }
+  }
 }
 // [AI-added] 2026-09-19: catalog-index cleanup for projects whose workspace disappeared.
 // Entries whose service data still exists are reported by the server as kept, not removed.
@@ -209,7 +212,7 @@ function card(project) {
   const outdated = project.online && consoleVersion && project.serviceVersion && project.serviceVersion !== consoleVersion;
   if (!bad) article.append(progressMeter('项目总进度', {
     total:project.taskCount, complete:project.taskCount - project.activeTaskCount
-  }));
+  }, project.estimate));
   article.append(node('p', `未完成 ${project.activeTaskCount} · ${project.online ? `服务运行中 · v${project.serviceVersion || '未知'}` : '服务未运行'}`, 'card-meta'));
   if (outdated) article.append(badge(`服务仍为旧版本，待重启`, 'warning'));
   const actions = node('div', undefined, 'card-actions');
@@ -348,6 +351,8 @@ function renderStatus() {
   const snapshot = ctx.snapshot;
   if (!snapshot) return;
   const now = clockTime();
+  const progress = $('completion-summary');
+  if (!progress.hidden) tickEstimates(progress, now, ctx.connected && !currentProject()?.readOnly);
   tickElapsed($('current-work'), now);
   if (ctx.tab === 'tasks') tickElapsed($('tab-tasks'), now);
   const health = snapshot.health?.status || 'unknown';
@@ -457,7 +462,7 @@ function renderProject() {
   const board = buildBoard(p || {}), work = board.work;
   const progress = $('completion-summary');
   progress.hidden = !p || ctx.tab === 'events';
-  if (!progress.hidden) renderProgress(progress, board.progress);
+  if (!progress.hidden) renderProgress(progress, board.progress, p.estimates);
   const strip = $('current-work'); strip.hidden = !p;
   strip.replaceChildren(node('h2', p?.readOnly || !ctx.connected ? '最近工作记录' : '当前工作'),
     ...(work.length ? work.map(w => workButton(w, true, board)) : [node('span', '暂无在途工作', 'subtle')]));

@@ -16,7 +16,9 @@ async function checkCompletion(page,service,projectId,sampleTasks) {
   const percentages=summary.locator('.completion-percent');
   const update=async change=>{
     service.store.change(state=>change(state.projects[projectId]));
-    await page.waitForFunction(rev=>document.querySelector('#revision').textContent.startsWith('revision '+rev+' '),
+    // The service coalesces changes, so the next snapshot can already be
+    // newer than the one written by the fixture. Check the actual UI below.
+    await page.waitForFunction(rev=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=rev,
       service.store.state.revision);
   };
   const checkRatio=async(project,goal)=>{
@@ -29,9 +31,24 @@ async function checkCompletion(page,service,projectId,sampleTasks) {
   await summary.getByText('暂无当前目标').waitFor();
   await update(p=>{
     const tasks=sampleTasks(12);
+    const base=Date.now()-95*60000, at=minute=>new Date(base+minute*60000).toISOString();
+    const round=(id,goalId,ids,start,end)=>({id,stageId:id,goalId,milestone:id,round:1,state:'completed',
+      verdict:'pass',reviewTaskIds:ids,members:ids.map(taskId=>({taskId})),
+      attempt:{id:'review-'+id,role:'brain',settled:true,startedAt:at(start),settledAt:at(end)}});
+    p.reviewStages={
+      past:round('past','past',Object.keys(tasks).slice(1,8),57,72),
+      latest:round('latest','now',['item8'],87,90)
+    };
     for(const [index,t] of Object.values(tasks).entries()) {
       t.goalId=index<8?'past':'now';
       t.state=index===0?'resolved':index<9?'accepted':index===9?'review_ready':'ready';
+      if(index<9) {
+        const stop=index===0?7:index===8?90:72;
+        if(index===0)t.resolution={resolvedAt:at(stop),replacementTaskId:'item1'};
+        else t.completedAt=at(stop);
+        t.attempts=[{role:'worker',id:'elapsed-'+index,contractRevision:1,settled:true,
+          startedAt:at(index===8?72:7*index),settledAt:at(index===8?87:7*(index+1))}];
+      }
       if(index===9)t.stageHeld=true;
     }
     p.tasks=tasks;
@@ -39,6 +56,17 @@ async function checkCompletion(page,service,projectId,sampleTasks) {
     p.activeGoalId='now';
   });
   await checkRatio('75%','25%');
+  const estimates=summary.locator('.completion-estimate');
+  const expected=Array(2).fill('预计剩余 约 22 分钟');
+  assert.match(await estimates.last().textContent(),/参考项目 9 项/);
+  assert.doesNotMatch(await estimates.first().textContent(),/样本少/);
+  assert.deepEqual(await estimates.locator('span:first-child').allTextContents(),expected);
+  for(const value of await estimates.allTextContents())assert.match(value,/预计完成 .*\d\d:\d\d/);
+  const home=await page.context().newPage();
+  try {
+    await home.goto(new URL('/catalog/',page.url()).href);
+    await home.locator('.project-card').filter({hasText:service.store.state.projects[projectId].title}).getByText(expected[0],{exact:true}).waitFor({timeout:8000});
+  } finally {await home.close();}
   assert.deepEqual(await summary.locator('.completion-held').allTextContents(),Array(2).fill('初审通过，待终审 1 项'));
   assert.deepEqual(await summary.locator('progress').evaluateAll(list=>list.map(el=>[el.value,el.max])),[[9,12],[1,4]]);
   await page.locator('[data-tab="tasks"]').click();
@@ -46,15 +74,20 @@ async function checkCompletion(page,service,projectId,sampleTasks) {
   await page.locator('#task-goal').selectOption('past');
   await page.locator('#task-search').fill('item1');
   await checkRatio('75%','25%');
+  assert.deepEqual(await estimates.locator('span:first-child').allTextContents(),expected);
   await page.setViewportSize({width:390,height:844});
   await page.locator('#theme-toggle').click();
   assert.ok(await summary.evaluate(el=>[el,...el.querySelectorAll('.completion-meter,.completion-top')].every(e=>e.scrollWidth<=e.clientWidth)));
-  await update(p=>{p.tasks.repair={...p.tasks.item11,id:'repair',title:'补修',dependsOn:['item11']};});
+  await update(p=>{p.paused=true;});
+  assert.ok((await estimates.allTextContents()).every(v=>v.includes('已暂停')&&!v.includes('预计完成')));
+  await update(p=>{p.paused=false;p.tasks.repair={...p.tasks.item11,id:'repair',title:'补修',dependsOn:['item11']};});
   await checkRatio('69%','20%');
+  assert.deepEqual(await estimates.locator('span:first-child').allTextContents(),Array(2).fill('预计剩余 约 32 分钟'));
   await update(p=>{
     for(const t of Object.values(p.tasks))if(t.goalId==='now'){t.state='accepted';delete t.stageHeld;}
   });
   await checkRatio('100%','100%');
+  assert.ok((await estimates.allTextContents()).every(v=>!v.includes('预计完成')));
   assert.equal(await summary.locator('.completion-held').count(),0);
   assert.equal(await summary.locator('.completion-status').textContent(),'待收尾');
   await update(p=>{
@@ -64,7 +97,27 @@ async function checkCompletion(page,service,projectId,sampleTasks) {
   });
   assert.equal(await summary.locator('.completion-name').textContent(),'新目标');
   assert.equal(await summary.locator('.completion-empty').textContent(),'暂无任务');
-  await update(p=>{p.activeGoalId=null;p.goals={};p.tasks={};});
+  await update(p=>{p.tasks.newTask={...sampleTasks(1).item0,id:'newTask',goalId:'next'};});
+  assert.match(await estimates.last().textContent(),/参考项目 9 项/);
+  await update(p=>{p.tasks={newTask:p.tasks.newTask};p.reviewStages={};});
+  assert.ok((await estimates.allTextContents()).every(v=>v.includes('暂无有效耗时样本')));
+  const timeAgo=minutes=>new Date(Date.now()-minutes*60000).toISOString();
+  await update(p=>{
+    p.tasks.previous={...p.tasks.newTask,id:'previous',state:'accepted',completedAt:timeAgo(10),
+      attempts:[{role:'worker',id:'old',contractRevision:1,startedAt:timeAgo(20),settled:true,settledAt:timeAgo(10)}]};
+    p.tasks.newTask.state='running';
+    p.tasks.newTask.attempts=[{role:'worker',id:'live',contractRevision:1,startedAt:timeAgo(3.25),settled:false}];
+  });
+  assert.deepEqual(await estimates.locator('span:first-child').allTextContents(),Array(2).fill('预计剩余 约 7 分钟'));
+  assert.match(await estimates.last().textContent(),/参考当前目标 1 项 · 样本少/);
+  await update(p=>{
+    const t=p.tasks.newTask;
+    t.state='accepted';
+    t.completedAt=timeAgo(0);
+    Object.assign(t.attempts[0],{settled:true,settledAt:t.completedAt});
+  });
+  assert.ok((await estimates.allTextContents()).every(v=>/实际完成 .*\d\d:\d\d/.test(v)&&!v.includes('预计剩余')));
+  await update(p=>{p.activeGoalId=null;p.goals={};p.tasks={};p.reviewStages={};});
   assert.deepEqual(await summary.locator('.completion-empty').allTextContents(),['暂无任务','暂无当前目标']);
   assert.equal(await percentages.count(),0);
 }
@@ -160,6 +213,7 @@ module.exports=async function browserCheck(root,sampleTasks,traceClient) {
       assert.equal(await target.locator('.completion-percent').textContent(),'100%');
       const offline=page.locator('#cards .project-card').filter({hasText:'workspace19'});
       assert.equal(await offline.locator('.completion-percent').textContent(),'74%');
+      assert.match(await offline.locator('.completion-estimate').textContent(),/服务离线/);
     }
     const open=performance.now();
     await target.getByText('进入控制台').click();

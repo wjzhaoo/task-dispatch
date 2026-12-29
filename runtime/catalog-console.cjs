@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const registry = require('./core/service-registry.cjs');
+const { completionEstimates } = require('./core/completion-estimate.cjs');
 const wizard = require('./wizard.cjs');
 // [AI-added] 2026-09-17 19:20
 const { alive, atomic, read } = require('./core/storage.cjs');
@@ -53,6 +54,7 @@ function projectView(options = {}) {
     const activeTaskCount=tasks.filter(task=>!require('./core/task-state.cjs').terminal(task)).length;
     return { key:entry.key, projectId:project?.id||entry.projectId, title:project?.title, workspace:entry.workspace, dataRoot:entry.dataRoot, workspaceExists:entry.workspaceExists,
       dataExists:entry.dataExists, online, taskCount, activeTaskCount, completed:!!project?.completedAt, paused:!!project?.paused,
+      estimate:project && taskCount ? completionEstimates(project, { tasks, online, includeGoal:false }).overall : undefined,
       ...service.facts, ...(online ? {serviceVersion:service.version} : {}) };
   });
 }

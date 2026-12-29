@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { bindingKey, matches } = require('./bindings.cjs');
 const attempts = require('./attempts.cjs');
+const { completionEstimates } = require('./completion-estimate.cjs');
 // [AI-added] 2026-09-17 20:21: Prevent a stale host response from pinning probe state forever.
 const hostCall = require('./host-call.cjs');
 const iso = () => new Date().toISOString();
@@ -210,6 +211,7 @@ class Monitor extends EventEmitter {
         if (c.active.length && c.wakeEnabled && !c.armed && !c.active.some(a => a.claimed)) alerts.push({ code: 'not_parked', binding: c.binding, message: '端未 park，待办尚未领取' });
       }
       return { id: p.id, workspace: p.workspace, mode: p.mode, archivedAt: p.archivedAt, paused: !!p.paused, completedAt: p.completedAt, startup: p.startup?.state,
+        estimates:completionEstimates(p, { tasks, blocked:dispatch.blocked }),
         team: (this.wake?.desktop || this.d.desktop) ? require('./project-setup.cjs').team(this.wake?.desktop || this.d.desktop, p) : undefined,
         ...(p.webSetup ? { title: p.title, ...require('./goals.cjs').summary(p) } : {}),
         usage:require('./usage.cjs').summary(this.store.state,p.id),reviewStages:require('./stage-review.cjs').summary(p),

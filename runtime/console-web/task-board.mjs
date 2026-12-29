@@ -127,7 +127,73 @@ function summarizeTasks(project, tasks, stages) {
   return { counts, progress:{ overall, goal } };
 }
 
-export function progressMeter(label, data) {
+function localFinish(ms, now) {
+  const date = new Date(ms), today = new Date(now);
+  const hm = [date.getHours(), date.getMinutes()].map(x => String(x).padStart(2, '0')).join(':');
+  if (date.toDateString() === today.toDateString()) return '今天 ' + hm;
+  const year = date.getFullYear() === today.getFullYear() ? '' : date.getFullYear() + '年';
+  return year + (date.getMonth() + 1) + '月' + date.getDate() + '日 ' + hm;
+}
+
+function timeLeft(ms) {
+  if (ms < 60000) return '不足 1 分钟';
+  const minutes = Math.ceil(ms / 60000);
+  const parts = [[Math.floor(minutes / 1440), '天'], [Math.floor(minutes / 60) % 24, '小时'], [minutes % 60, '分钟']];
+  return '约 ' + parts.filter(([amount]) => amount).slice(0, 2).map(([n, unit]) => n + ' ' + unit).join(' ');
+}
+
+const estimateStates = {
+  paused:'已暂停，恢复后重新预估', blocked:'等待解除阻塞后重新预估',
+  waiting:'开始后预估完成时间', offline:'服务离线，暂不预估',
+  insufficient:'暂无有效耗时样本，暂不预估', empty:''
+};
+
+export function estimateText(estimate, now, connected = true) {
+  if (!connected) return ['同步中断，估时已暂停'];
+  if (!estimate) return ['当前服务未提供估时数据'];
+  if (estimate.status === 'done') {
+    return estimate.completedAt ? ['任务已完成', '实际完成 ' + localFinish(estimate.completedAt, now)] : ['任务已全部完成'];
+  }
+  if (estimate.status !== 'estimated') return [estimateStates[estimate.status] || '暂无预估'];
+  const { remainingMs, runningSince, runningBudgetMs } = estimate;
+  const elapsed = runningSince ? Math.max(0, now - runningSince) : 0;
+  const left = remainingMs - elapsed;
+  if (left <= 0 || (runningBudgetMs && elapsed >= runningBudgetMs)) {
+    return ['本轮已超出历史均值，等待进度更新'];
+  }
+  return ['预计剩余 ' + timeLeft(left), '预计完成 ' + localFinish(now + left, now)];
+}
+
+// The timer touches only the changing text. Replacing the whole card would
+// lose keyboard focus, selections and pending confirmation buttons.
+const forecasts = new WeakMap();
+function updateEstimate(row, now, connected) {
+  const estimate = forecasts.get(row);
+  const [remaining, finish] = estimateText(estimate, now, connected);
+  const source = estimate?.source === 'goal' ? '当前目标' : '项目';
+  const reference = finish && estimate.samples
+    ? `参考${source} ${estimate.samples} 项${estimate.fewSamples ? ' · 样本少' : ''}` : '';
+  const parts = [remaining, finish || '', reference];
+  for (let i = 0; i < parts.length; i++) {
+    const item = row.children[i];
+    if (item.textContent !== parts[i]) item.textContent = parts[i];
+  }
+}
+
+export function tickEstimates(root, now, connected) {
+  for (const row of root.querySelectorAll('.completion-estimate')) updateEstimate(row, now, connected);
+}
+
+function estimateRow(estimate) {
+  const row = el('div', undefined, 'completion-estimate');
+  row.title = '按已完成任务的平均历时估算，仅包含已登记的任务。重叠时段只算一次。等待、返修和新增任务会影响结果。';
+  row.append(el('span'), el('span'), el('small'));
+  forecasts.set(row, estimate);
+  updateEstimate(row, Date.now(), true);
+  return row;
+}
+
+export function progressMeter(label, data, estimate) {
   const panel = el('div', undefined, 'completion-meter');
   const top = el('div', undefined, 'completion-top');
   top.append(el('strong', label));
@@ -154,15 +220,15 @@ export function progressMeter(label, data) {
   const note = el('div', undefined, 'completion-counts');
   note.append(el('span', count));
   if (held) note.append(el('span', `初审通过，待终审 ${held} 项`, 'completion-held'));
-  panel.append(bar, note);
+  panel.append(bar, note, estimateRow(estimate));
   return panel;
 }
 
-export function renderProgress(root, { overall, goal }) {
-  const signature = JSON.stringify([overall, goal]);
+export function renderProgress(root, { overall, goal }, estimates) {
+  const signature = JSON.stringify([overall, goal, estimates]);
   if (root.dataset.signature === signature) return;
   root.dataset.signature = signature;
-  root.replaceChildren(progressMeter('项目总进度', overall), progressMeter('当前目标进度', goal));
+  root.replaceChildren(progressMeter('项目总进度', overall, estimates?.overall), progressMeter('当前目标进度', goal, estimates?.goal));
 }
 
 export function matchesTask(task, board, options = {}) {
