@@ -3,7 +3,7 @@ export const commandLabels = {
   'start-work': '开始项目', 'start-goal': '开始目标 / 加入队列', 'cancel-goal': '取消目标',
   pause: '暂停项目', resume: '继续项目', retry: '重试任务', 'task-budget': '追加尝试额度',
   assign: '改派执行员', 'rebind-invite': '生成改绑提示词', 'rebind-cancel': '取消改绑邀请',
-  detach: '解绑成员', 'wake-retry': '重试唤醒', 'wake-remind': '再次提醒',
+  'disable-ui-review': '取消设计师配置', detach: '解绑成员', 'wake-retry': '重试唤醒', 'wake-remind': '再次提醒',
   'finish-project': '结束项目', 'reopen-project': '重新开启项目', 'archive-project': '归档项目',
   'restore-project': '恢复归档项目', 'delete-project': '永久删除项目', 'reset-task': '重置任务',
   'cleanup-preview': '清理存储', 'cleanup-apply': '清理存储', stop: '停止服务'

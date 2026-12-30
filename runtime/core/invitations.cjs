@@ -25,9 +25,13 @@ const ROLE_TEMPLATES = Object.freeze({
     operation: 'connect', title: '请使用 task-dispatch 接入执行端。',
     roleGuide: '仅处理本执行员的正式任务，不得自审。换人使用新邀请，不复用旧凭据。'
   }),
+  ui_reviewer: Object.freeze({
+    operation: 'connect', title: '请作为独立 UI 设计审核员接入 task-dispatch。',
+    roleGuide: '负责实现后的单界面和整合版审核。只读查看界面证据、指出严重问题和改进建议，不修改代码。'
+  }),
   reviewer: Object.freeze({
     operation: 'connect', title: '请作为独立小脑审核员接入 task-dispatch。',
-    roleGuide: '仅独立初审，只读检查候选。替换已有会话须核实后改绑。'
+    roleGuide: '负责功能与代码初审，只读检查候选。替换已有会话须核实后改绑。'
   }),
   brain: Object.freeze({
     operation: 'rebind', title: '请接替 task-dispatch 大脑。',

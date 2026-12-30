@@ -5,7 +5,9 @@ function summary(state,projectId){
   const seen=new Set(),events=(state.events||[]).filter(e=>e.projectId===p.id&&e.id&&!seen.has(e.id)&&seen.add(e.id));
   const tasks=Object.values(p.tasks),runs=new Map(tasks.flatMap(t=>(t.attempts||[]).map(r=>[r.id,r])));
   for(const b of Object.values(p.reviewStages||{}))for(const r of [...(b.attemptHistory||[]),...(b.attempt?[b.attempt]:[])])runs.set(r.id,r);
-  const preparedEvents=events.filter(e=>['attempt_prepared','stage_review_prepared'].includes(e.type)&&e.attemptId);
+  for(const t of tasks) for(const j of t.uiAttempts||[]) if(j.claimedAt) runs.set(j.id,j);
+  if(p.uiJob?.claimedAt)runs.set(p.uiJob.id,p.uiJob);
+  const preparedEvents=events.filter(e=>['attempt_prepared','stage_review_prepared','ui_claimed'].includes(e.type)&&e.attemptId);
   for(const e of preparedEvents)if(!runs.has(e.attemptId))runs.set(e.attemptId,{id:e.attemptId,role:e.role,historyOnly:true});
   // Index each event once. Long-running projects can have thousands of
   // historical attempts and refresh this view on every console heartbeat.

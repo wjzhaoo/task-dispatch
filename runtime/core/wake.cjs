@@ -1,5 +1,6 @@
 'use strict';
 const {bindingKey,restoreStandby}=require('./bindings.cjs');
+const ui=require('./ui-review.cjs');
 
 const sessionBinding = require('../../packages/session-wake/core/binding.cjs');
 const {deliver, errorText, repairHost} = require('../../packages/session-wake/core/delivery.cjs');
@@ -15,6 +16,8 @@ const TASK_CLAIM_GRACE_MS=60_000;
 // Resolve it again after asynchronous work, including each adapter's preflight.
 function pendingNotice(p, marker, taskId) {
   if (!p || !marker) return;
+  if (marker===ui.wakeMarker(p))
+    return {key:bindingKey(p.uiJob),record:p.uiJob};
   if (marker.startsWith('TASK-DISPATCH-WAKE:')) {
     for (const task of taskId ? [p.tasks[taskId]] : Object.values(p.tasks)) {
       const run = task?.attempts.at(-1);
@@ -93,6 +96,8 @@ function readyTargets(p) {
     if(notice?.marker===marker && ['sending','sent','uncertain'].includes(notice.status))return;
     targets.push([marker,b.clientId,b.wake.threadId]);
   }
+  const uiMarker=ui.wakeMarker(p);
+  if(uiMarker) add(bindingKey(p.uiJob),p.uiJob,uiMarker);
   for(const task of Object.values(p.tasks)){
     const run=task.attempts.at(-1);
     if (run?.delivery && !run.settled && !run.claimedBy)
@@ -186,11 +191,17 @@ class Wake {
   }
   apply(identity, input) {
     const candidate = this.candidate(identity, input), b = this.desktop.assertBinding(identity);
-    if (JSON.stringify(b.wake) === JSON.stringify(candidate) && b.provider === candidate.provider && !b.continuationError) return;
+    if (JSON.stringify(b.wake) === JSON.stringify(candidate) && b.provider === candidate.provider && !b.continuationError && !b.uiOffline) return;
     this.store.change(s => {
       const q = s.projects[identity.projectId].bindings[bindingKey(identity)];
       q.provider = candidate.provider; q.sessionId = candidate.threadId; q.wake = candidate;
       delete q.continuationError;
+      if (identity.role==='ui_reviewer' && q.uiOffline) {
+        delete q.uiOffline;
+        const project=s.projects[identity.projectId];
+        if (project.uiJob) ui.rearm(project,bindingKey(project.uiJob));
+        this.store.event(s,'ui_restored',{projectId:project.id,role:identity.role});
+      }
     });
   }
   async bind(identity, input) {
@@ -264,6 +275,26 @@ class Wake {
     if (result.reason === 'status-unknown') return {attempted:false,note:'宿主应用无响应且状态未知，服务不会强杀；请手动重启宿主应用'};
     return {attempted:false,note:`宿主应用自动修复未执行（${result.reason}${result.error ? '：' + result.error : ''}），需人工处理`};
   }
+  async probeDesigner(p) {
+    const member=p.bindings?.ui_reviewer, link=member?.wake;
+    if (!ui.enabled(p) || !link || (!p.uiJob && !member.uiOffline)) return;
+    let thread;
+    try {
+      ({thread}=await hostCall.read(this.forProvider(link.provider),link,this.readTimeoutMs));
+    } catch { return; } // A transient transport error cannot revoke a claimed review.
+    const current=this.store.state.projects[p.id],b=current?.bindings?.ui_reviewer;
+    if (this.stopped || b?.clientId!==member.clientId || thread?.id!==link.threadId) return;
+    const offline=thread.reachable===false || ['offline','closed','terminated'].includes(thread.status?.type);
+    if (!offline && (!thread.cwd || !sessionBinding.sameWorkspace(p.workspace,thread.cwd) ||
+        !(thread.reachable===true || ['idle','active','busy','running'].includes(thread.status?.type)))) return;
+    if (!!b.uiOffline===offline) return;
+    this.store.change(s=>{
+      const q=s.projects[p.id];
+      q.bindings.ui_reviewer.uiOffline=offline;
+      if (!offline && q.uiJob) ui.rearm(q,bindingKey(q.uiJob));
+      this.store.event(s,offline?'ui_offline':'ui_restored',{projectId:p.id,role:'ui_reviewer'});
+    });
+  }
   async scan(targets) {
     for(const p of Object.values(this.store.state.projects)) {
       if(this.stopped || this.desktop.d.pendingSettlements.size)return;
@@ -290,6 +321,18 @@ class Wake {
       if (p.resumeWake) {
         const resume = () => require('./resume-wake.cjs').deliver(this,p.id);
         await (this.desktop.d.work ? this.desktop.d.work.notify(p.id,resume) : resume());
+      }
+      await this.probeDesigner(p);
+      const current=this.store.state.projects[p.id];
+      const uiJob=current && ui.activeJob(current);
+      if (uiJob) {
+        const binding=current.bindings?.[bindingKey(uiJob)];
+        const marker=ui.wakeMarker(current);
+        if (marker && binding?.armed && binding.wake && uiJob.wakeNotice?.status!=='sent') {
+          await this.notify(current,binding,marker,
+            'task-dispatch 有 UI 审核待办。使用本会话凭据实际执行 desktop-client claim，按正式任务处理并 submit。','请核对 UI 审核员接收状态。');
+        }
+        continue;
       }
       require('./planning.cjs').reconcile(this.store,p.id);
       const job=require('./brain-jobs.cjs').next(this.store.state.projects[p.id]);

@@ -33,7 +33,7 @@ function finish(wake, identity, plan) {
 
 async function connect(wake, input) {
   const desktop = wake.desktop, store = desktop.store;
-  if (!['brain','reviewer','worker'].includes(input.role)) throw Error('Role must be brain, worker or reviewer');
+  if (!['brain','reviewer','ui_reviewer','worker'].includes(input.role)) throw Error('Role must be brain, worker, reviewer or ui_reviewer');
   if (!input.provider) throw Error('connect requires explicit --provider <actual host>');
   if (input.waitLocked) throw Error('已有 wait 进程或遗留锁；核对并续等原进程，不能同时配置唤醒。');
   const provider = assertRoleProvider(input.role, input.provider), workspace = plainDirectory(input.workspace);

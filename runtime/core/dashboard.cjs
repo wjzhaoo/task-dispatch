@@ -13,17 +13,18 @@ function sourceKind(root, workspaces, home) {
 function persistedProject(p, service, state={projects:{[p.id]:p},events:[]}) {
   const connections = Object.entries(p.bindings || {}).map(([key, b]) => {
     const active = Object.values(p.tasks || {}).flatMap(t => (t.attempts || []).filter(a => !a.settled && bindingKey(a) === key).map(a => ({ taskId: t.id, attemptId: a.id, claimed: !!a.claimedBy, state: t.state })));
-    if(key==='brain')for(const b of Object.values(p.reviewStages||{}))if(b.attempt&&!b.attempt.settled)active.push({taskId:'阶段 '+b.stageId+' / '+b.id,attemptId:b.attempt.id,claimed:!!b.attempt.claimedBy,state:b.state});
+    if(p.uiJob && bindingKey(p.uiJob)===key)active.push({taskId:p.uiJob.taskId,attemptId:p.uiJob.id,claimed:!!p.uiJob.claimedBy,state:'reviewing'});
+    if(key==='brain')for(const b of Object.values(p.reviewStages||{}))if(b.state!=='ui_review'&&b.attempt&&!b.attempt.settled)active.push({taskId:'阶段 '+b.stageId+' / '+b.id,attemptId:b.attempt.id,claimed:!!b.attempt.claimedBy,state:b.state});
     // [AI-added] 2026-09-17 11:46
     const rebindInvitation=Object.values(p.rebindInvitations||{}).filter(invite=>invite.binding===key).sort((a,c)=>Date.parse(c.createdAt)-Date.parse(a.createdAt))[0];
     return { id: `${p.id}/${key}/${b.clientId}`, binding: key, clientId: b.clientId, sessionId: b.sessionId,
-      provider: b.provider || 'unknown', role: ['brain','reviewer'].includes(key) ? key : 'worker',
+      provider: b.provider || 'unknown', role: ['brain','reviewer','ui_reviewer'].includes(key) ? key : 'worker',
       workerId: key.startsWith('worker:') ? key.slice(7) : key === 'worker' ? 'default' : undefined, continuationError: clean(b.continuationError),
       wakeEnabled: !!b.wake, armed: !!b.armed, armedAt: b.armedAt || null, contact: null, observation: null, communication: 'unknown', observationStale: true,
       handoverPending: !!p.handovers?.[key], rebindInvitation:rebindInvitation?pick(rebindInvitation,['id','status','expiresAt','clientId','recover']):null, active };
   });
-  const tasks = Object.values(p.tasks || {}).map(t => ({ ...pick(t, ['id','title','state','completedAt','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld']), dependsOn: t.dependsOn || [],
-    supersedes:t.supersedes||[],resolution:t.resolution||null,attention:t.attention?pick(t.attention,['id','message','kind','createdAt','acknowledged']):null,
+  const tasks = Object.values(p.tasks || {}).map(t => ({ ...pick(t, ['id','title','state','completedAt','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld','uiReviewRequired','uiReviewAdded','uiReviewReason']), dependsOn: t.dependsOn || [],
+    uiReview:require('./ui-review.cjs').visible(t.uiReview,clean),uiDetails:require('./ui-review.cjs').details(t,clean),supersedes:t.supersedes||[],resolution:t.resolution||null,attention:t.attention?pick(t.attention,['id','message','kind','createdAt','acknowledged']):null,
     budgetExhausted: attempts.exhausted(t), waitingForWorker: t.state === 'ready' && !matches(p, t), attempts: (t.attempts || []).map(a => ({ ...pick(a, ['id','role','workerId','provider','model','startedAt','claimedAt','settled','claimedBy']), settledAt: a.settledAt,
       progress: pick(a.progress, ['at','stage','summary']), wakeNotice: pick(a.wakeNotice, ['status','at','error','marker']), usage: a.usage || a.observedUsage || null,
       usageStatus: require('./usage.cjs').observation(a) })) }));
@@ -33,7 +34,7 @@ function persistedProject(p, service, state={projects:{[p.id]:p},events:[]}) {
   if (p.planning?.state === 'pending') alerts.push({ code: 'planning', message: '阶段收尾待处理' });
   for (const t of tasks) if (['blocked','uncertain'].includes(t.state)) alerts.push({ code: t.state, taskId: t.id, message: t.error || '任务需要核实' });
   return { id: p.id, workspace: p.workspace, mode: p.mode, archivedAt: p.archivedAt, paused: !!p.paused, completedAt: p.completedAt,
-    usage:require('./usage.cjs').summary(state,p.id),reviewStages:require('./stage-review.cjs').summary(p),
+    uiReview:require('./ui-review.cjs').summary(p,clean),usage:require('./usage.cjs').summary(state,p.id),reviewStages:require('./stage-review.cjs').summary(p,clean),
     startup: p.startup?.state, planning: p.planning ? { state: p.planning.state, needsAttention: !!p.planning.needsAttention } : null,
     connections, tasks, alerts, readOnly: true, service: { key: service.key, dataRoot: service.root, online: service.online, kind: service.kind } };
 }

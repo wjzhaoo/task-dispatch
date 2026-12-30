@@ -49,6 +49,20 @@ async function harness(request = async () => ({ ok: true })) {
   return { ...context.controller, get, owner, project, calls };
 }
 
+test('cancelling designer configuration is a confirmed project action even when nobody is connected',async()=>{
+  const h=await harness();
+  await h.openCommand('disable-ui-review');
+  assert.equal(h.calls.length,0);
+  assert.equal(h.get('command-dialog').open,true);
+  assert.match(h.get('impact').textContent,/功能初审结论/);
+  assert.match(h.get('execute').textContent,/确认取消设计师配置/);
+  await h.submit();
+  assert.equal(h.calls[0].action,'disable-ui-review');
+  assert.equal(h.calls[0].confirmed,true);
+  assert.equal(h.calls[0].projectId,'p');
+  assert.equal(h.calls[0].binding,undefined);
+});
+
 test('routine clicks execute once without a dialog, reason input or checkbox', async () => {
   const { needsDialog } = await policy;
   for (const action of ['start-work', 'start-goal', 'pause', 'resume', 'reopen-project', 'wake-retry', 'wake-remind', 'rebind-cancel']) assert.equal(needsDialog(action), false, action);

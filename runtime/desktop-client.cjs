@@ -66,7 +66,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   validateWorkerId(selectedWorker);
   const capability=option('--capability');if(capability)validateWorkerId(capability);
   const role = connecting ? option('--role',savedCredential?.role||'brain') : undefined;
-  if(connecting&&!['brain','worker','reviewer'].includes(role))throw Error('Role must be brain, worker or reviewer');
+  if(connecting&&!['brain','worker','reviewer','ui_reviewer'].includes(role))throw Error('Role must be brain, worker, reviewer or ui_reviewer');
   // [AI-added] 2026-09-16 21:34
   const recoveryRequested=args.includes('--recover'),recoveryConfirmed=!['recover','retry','stage-resume'].includes(command)&&args.includes('--confirmed-stopped');
   if(recoveryRequested!==recoveryConfirmed)throw Error('Brain recovery requires both --recover and --confirmed-stopped');
@@ -117,7 +117,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
   }
   if (command === 'discover') {
     const workspace = path.resolve(option('--workspace', process.cwd())), role = option('--role');
-    if (role && !['brain', 'worker', 'reviewer'].includes(role)) throw Error('Role must be brain, worker or reviewer');
+    if (role && !['brain', 'worker', 'reviewer', 'ui_reviewer'].includes(role)) throw Error('Role must be brain, worker, reviewer or ui_reviewer');
     const directory = path.join(root, 'connections');
     const connections = [];
     for (const entry of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
@@ -302,6 +302,8 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
       console.log(JSON.stringify(await call(root,credential,{action:command,activityId:option('--activity'),usage:option('--usage-file')?read(option('--usage-file')):undefined})));
     } else if (command === 'stage-register') {
       console.log(JSON.stringify(await call(root,credential,{...read(option('--file')),action:command})));
+    } else if (command === 'ui-preview') {
+      console.log(JSON.stringify(await call(root,credential,{action:command,taskId:option('--task'),attemptId:option('--attempt')})));
     } else if (command === 'stage-submit') {
       const result=read(option('--file'));console.log(JSON.stringify(await call(root,credential,{action:command,roundId:result.roundId,attemptId:result.attemptId,result,usage:option('--usage-file')?read(option('--usage-file')):undefined})));
     } else if (command === 'stage-resume') {
@@ -312,7 +314,7 @@ connect/rebind 必须显式传真实 --provider。wake 平台还必须核实真�
     const result = read(option('--file'));
     const usageFile = option('--usage-file');
     console.log(JSON.stringify(await call(root, credential, { action: 'submit', taskId: result.taskId, attemptId: result.attemptId, result, usage: usageFile ? read(usageFile) : undefined })));
-    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, recovery-preview, recover, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, plan-many, closeout, preflight, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
+    } else throw Error('Commands: resume, start-work, start-goal, finish-goal, connect, rebind, detach, invite, handoff-invite, staff, assign, task-budget, recovery-preview, recover, retry, revise-task, resolve-task, discover, discover-session, status, wait, claim, plan, plan-many, closeout, preflight, ui-preview, submit, progress, park, finish-project, scope-ack, attention-ack, activity-start, activity-end, stage-register, stage-submit, stage-resume');
 }
 if (require.main === module) main().catch(e => { console.error(require('./core/continuation.cjs').detail(e)); process.exitCode = 1; });
 module.exports = { call };

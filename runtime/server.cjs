@@ -84,6 +84,7 @@ const wake = new (require('./core/wake.cjs').Wake)(desktop, wakeAdapter || new (
           // [AI-added] 2026-09-22 10:20: Explicit opt-in and separate shared receipt protocol.
           if (['stage-register','stage-submit','stage-resume'].includes(v.action)) return reply(200,require('./core/stage-review.cjs')[v.action.slice(6)](desktop,identity,v));
           // [AI-added] 2026-09-22 09:20: Authenticated, non-mutating attempt inspection.
+          if (v.action === 'ui-preview') return reply(200,require('./core/ui-review.cjs').preview(desktop,identity,v));
           if (v.action === 'preflight') return reply(200, desktop.preflight(identity,v));
         if (v.action === 'finish-project') return reply(200, desktop.finishProject(identity));
         if (v.action === 'finish-goal') return reply(200, desktop.finishGoal(identity, v));

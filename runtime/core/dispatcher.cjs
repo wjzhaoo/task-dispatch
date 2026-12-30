@@ -1,6 +1,7 @@
 'use strict';
 const {bindingKey,workerId:validateWorkerId,matches,restoreStandby}=require('./bindings.cjs');
 const attempts = require('./attempts.cjs');
+const ui = require('./ui-review.cjs');
 // [AI-added] 2026-09-12 11:00
 
 const fs = require('node:fs');
@@ -94,7 +95,7 @@ class Dispatcher {
       }
       constraints.checkScope(p,{goalId},input.allowedPaths,declarations.userConstraints);
       p.tasks[input.id] = { id: input.id, title: input.title, instructions: input.instructions, acceptance: input.acceptance, allowedPaths: input.allowedPaths, dependsOn: deps,
-        ...declarations,
+        ...declarations, ...(ui.enabled(p) ? ui.flags(input) : {}),
         ...(goalId ? { goalId } : {}),
         ...(supersedes.length ? { supersedes, supersedeReason: input.supersedeReason.trim() } : {}),
         state: 'ready', repairs: 0, sessions: {}, attempts: [], findings: [] };
@@ -243,6 +244,7 @@ class Dispatcher {
       if (supersedes.length) { t.supersedes = supersedes; t.supersedeReason = input.supersedeReason.trim(); }
       else { delete t.supersedes; delete t.supersedeReason; }
       if (input.validationProfile) t.validationProfile = input.validationProfile; else delete t.validationProfile;
+      if(ui.enabled(p) && input.uiReviewRequired!==undefined){ui.flags(input);t.uiReviewRequired=input.uiReviewRequired;}
       if(t.roundId)require('./stage-review.cjs').reviseContract(p,t,reason.trim());
       this.store.event(s, 'task_revised', { projectId, taskId, contractRevision: t.contractRevision, reason: reason.trim() });
     });
@@ -337,6 +339,7 @@ class Dispatcher {
       for (const p of Object.values(this.store.state.projects)) require('./lifecycle.cjs').recoverActivities(this.store, p);
     });
     require('./stage-review.cjs').recover(this);
+    for (const p of Object.values(this.store.state.projects)) if (p.uiJob && !p.archivedAt) ui.reconcile(this,p);
     for (const p of Object.values(this.store.state.projects)) for (const t of Object.values(p.tasks)) {
       // [AI-added] 2026-09-22 09:20: A committed blocked verdict can still lack its separate alert write.
       const latest=t.attempts.at(-1);
@@ -396,6 +399,7 @@ class Dispatcher {
         this.store.change(s => { s.projects[projectId].tasks[taskId].attempts.at(-1).usage = usage; });
       }
       const result = parseResult(receipt.text, { projectId, taskId, attemptId: runId, role: run.role, artifactId: run.artifactId });
+      ui.validate(p,run,result);
       if (run.role === 'worker') {
         const candidate = loadSnapshot(this.artifacts, receipt.artifactId), before = loadSnapshot(this.artifacts, run.baselineId);
         if (snapshotApi.monitoredHash(manifest(p.workspace, run.snapshotPolicy)) !== candidate.monitoredHash) throw Error('Workspace changed after completion snapshot');
@@ -405,6 +409,7 @@ class Dispatcher {
         this.store.change(s => {
           const task = s.projects[projectId].tasks[taskId];
           task.artifactId = candidate.id; task.artifactHash = candidate.hash; task.changedFiles = changed; task.workerReport = result;
+          ui.worker(s.projects[projectId],task,result);
           delete task.preReview; delete task.stageHeld; delete task.recoveryGuidance;
           task.snapshotPolicy = run.snapshotPolicy;
           delete task.scopeRecovery;
@@ -438,19 +443,11 @@ class Dispatcher {
             verdict:result.verdict, findings:result.findings.map(({key,message})=>({key,message}))
           };
           delete task.reviewDrift;
-          task.preReview=result;
-          require('./stage-review.cjs').held(s.projects[projectId],task,run,result);
-          if (result.verdict === 'pass') task.state = 'review_ready';
-          else if (result.verdict === 'blocked') task.state = 'blocked';
-          else { task.repairs++; task.state = task.repairs <= 2 ? 'ready' : 'blocked'; }
-          task.error = task.state === 'blocked' ? result.summary + (task.repairs > 2 ? ' (automatic repair limit reached)' : '') : null;
-          task.resumePhase = result.verdict === 'needs_fix' ? 'worker' : 'brain';
-          task.blockKind = result.verdict === 'blocked' ? (result.blockKind || 'review') : null;
+          ui.preliminary(this,s,s.projects[projectId],task,run,result);
           task.attempts.at(-1).settled = true;
           task.attempts.at(-1).settledAt = new Date().toISOString();
           task.attempts.at(-1).submissionHash = sha(receipt.text);
           restoreStandby(s.projects[projectId], bindingKey(run), run.claimedBy);
-          this.store.event(s, 'review_decision', { projectId, taskId, attemptId: runId, role:run.role, verdict: result.verdict, artifactId: task.artifactId });
         });
         // [AI-added] 2026-09-19: Review verdicts that block the task escalate to the brain too.
         if (this.store.state.projects[projectId].tasks[taskId].state === 'blocked')
@@ -488,6 +485,7 @@ class Dispatcher {
       if (this.active.size >= (this.config.maxConcurrent || 2)) break;
       if (p.paused || p.completedAt || this.active.has(p.id)) continue;
       if (require('./startup.cjs').waiting(p)) continue;
+      if (p.uiJob) { ui.reconcile(this,p); continue; }
       // [AI-added] 2026-09-22 10:20: Only fixed peers advance while preliminary passes are held.
       const batchGate=require('./stage-review.cjs').gate(this,this.store.state.projects[p.id]);
       if (Object.values(p.brainActivities||{}).some(a=>!a.settledAt&&!a.settled)) continue;
@@ -516,6 +514,12 @@ class Dispatcher {
   endPreparation(projectId) {
     this.active.delete(projectId);
     this.work.refresh();
+  }
+  deliveryPrompt(p,t,run) {
+    // Cached prompts from the old default can ask a functional reviewer to
+    // double as a designer. Rebuild from the same frozen task on a mode change.
+    if (run.delivery?.uiReviewMode===ui.mode(p)) return run.delivery.prompt;
+    return prompt(p, t, { ...run, artifactId: t.artifactId }, prior=>this.priorReview(p.id,t.id,prior)) + '\n\n桌面会话模式：上述最终 JSON 是提交报告格式。将报告保存到项目外，通过 desktop-client submit 提交；不要仅在聊天里回复就结束交接。按 submit 返回的 nextAction/nextInstruction 继续：已绑定唤醒则实际 park，返回 job 继续处理，parked:true 才结束回合；无唤醒则实际 wait --seconds 60，宿主工具超时至少 90 秒。completed:true 才停止协作。';
   }
   async execute(projectId, taskId, signal) {
     let p = this.store.state.projects[projectId], t = p.tasks[taskId];
@@ -585,7 +589,7 @@ class Dispatcher {
       require('./brain-attention.cjs').raise(this, projectId, taskId, e.message);
       return;
     }
-    const delivery = () => ({ cwd, prompt: prompt(p, t, { ...run, artifactId: t.artifactId }, prior=>this.priorReview(p.id,t.id,prior)) + '\n\n桌面会话模式：上述最终 JSON 是提交报告格式。将报告保存到项目外，通过 desktop-client submit 提交；不要仅在聊天里回复就结束交接。按 submit 返回的 nextAction/nextInstruction 继续：已绑定唤醒则实际 park，返回 job 继续处理，parked:true 才结束回合；无唤醒则实际 wait --seconds 60，宿主工具超时至少 90 秒。completed:true 才停止协作。', ...(reviewManifest ? { reviewManifest } : {}) });
+    const delivery = () => ({ cwd, uiReviewMode:ui.mode(p), prompt:this.deliveryPrompt(p,t,run), ...(reviewManifest ? { reviewManifest } : {}) });
     if (!(role!=='worker'&&validationConfig)) run.delivery=delivery();
     this.store.change(s => {
       const task = s.projects[projectId].tasks[taskId]; task.state = role === 'worker' ? 'running' : 'reviewing'; task.attempts.push(run); s.projects[projectId].turns++;

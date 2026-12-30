@@ -35,6 +35,7 @@ function reconcile(store, projectId) {
 }
 function job(p) {
   if (!p.planning || p.planning.state!=='pending') return null;
+  const design = require('./ui-review.cjs').enabled(p) ? '界面及公共样式任务在 plan 设置 uiReviewRequired 为 true，写明受影响的界面、关键状态和取证路径。' : '';
   if (p.planning.resetTaskIds?.length) {
     const goal = require('./goals.cjs').current(p);
     if (p.goals && (!goal || p.planning.goalId !== goal.id)) return null;
@@ -50,13 +51,13 @@ function job(p) {
     const prefix = 'g' + goal.id.replace('goal-', '').slice(0, 8) + '-';
     return { kind: 'planning', projectId: p.id, goalId: goal.id, planningId: p.planning.id, role: 'brain', cwd: p.workspace,
       acceptedTaskIds: p.planning.acceptedTaskIds, needsAttention: !!p.planning.needsAttention, brief: { goalId: goal.id, title: goal.title, objective: goal.objective },
-      prompt: `用户已明确授权当前目标开始，其他排队目标暂不处理。目标 ${goal.id}：${goal.title}\n目标与验收要求：\n${goal.objective}\n读取项目规则、status.staffing 和 reviewStages，复用已配置成员，不重复 staff、邀请或等待开始。任务和阶段编号须在项目内唯一，建议使用 ${prefix} 前缀；plan 与 stage-register 可传 goalId=${goal.id}，服务也会核对并自动关联当前目标。大脑负责规划、派发、故障恢复与整体终审，执行员实现、初审端独立初审。plan 时用 userConstraints 保留用户明确要求的原文与出处，用 taskLogPath 标明当前任务的日志文件。自己划定的 allowedPaths 可按需修订。阶段有问题时追加关联修复任务并复审，不改旧契约。达到本目标全部验收要求且所有任务通过或明确解决后，实际执行 finish-goal --goal ${goal.id} --summary <验收摘要>，按回执继续；服务会处理下一个已授权目标。队列为空时待命，不调用 finish-project，不因空队列宣称验收完成。先自行恢复技术故障。仍无法推进时 closeout outcome=blocked 报告具体原因。` };
+      prompt: `用户已明确授权当前目标开始，其他排队目标暂不处理。目标 ${goal.id}：${goal.title}\n目标与验收要求：\n${goal.objective}\n读取项目规则、status.staffing 和 reviewStages，复用已配置成员，不重复 staff、邀请或等待开始。任务和阶段编号须在项目内唯一，建议使用 ${prefix} 前缀；plan 与 stage-register 可传 goalId=${goal.id}，服务也会核对并自动关联当前目标。大脑负责规划、派发、故障恢复与整体终审，执行员实现、初审端独立初审。${design}plan 时用 userConstraints 保留用户明确要求的原文与出处，用 taskLogPath 标明当前任务的日志文件。自己划定的 allowedPaths 可按需修订。阶段有问题时追加关联修复任务并复审，不改旧契约。达到本目标全部验收要求且所有任务通过或明确解决后，实际执行 finish-goal --goal ${goal.id} --summary <验收摘要>，按回执继续；服务会处理下一个已授权目标。队列为空时待命，不调用 finish-project，不因空队列宣称验收完成。先自行恢复技术故障。仍无法推进时 closeout outcome=blocked 报告具体原因。` };
   }
   if (p.planning.kind === 'initial') return { kind: 'planning', projectId: p.id, planningId: p.planning.id, role: 'brain', cwd: p.workspace, acceptedTaskIds: [],
-    brief: { title: p.title, objective: p.objective }, prompt: `任务：${p.title}\n${p.objective}\n使用 plan 与 stage-register 规划已授权的工作。` };
+    brief: { title: p.title, objective: p.objective }, prompt: `任务：${p.title}\n${p.objective}\n使用 plan 与 stage-register 规划已授权的工作。${design}` };
   return {kind:'planning',projectId:p.id,planningId:p.planning.id,role:'brain',cwd:p.workspace,
     acceptedTaskIds:p.planning.acceptedTaskIds,needsAttention:!!p.planning.needsAttention,
-    prompt:'阶段终审已结算。读取 status.reviewStages 的整体结论及 issues；未通过时必须追加新任务并在 stage-register.members[].repairKeys 关联所有问题，保持相同 stageId、milestone、acceptance，使用新 roundId。已通过可规划下一个完整功能阶段。plan 只登记草案；stage-register 提交完整计划并自动结清本待办。不能将原任务重置为 ready，也不能将小脑初审当最终通过。全部目标完成时调用 finish-project；无法推进用 closeout outcome=blocked 报告原因。不得因空队列宣称完成。'};
+    prompt:'阶段终审已结算。读取 status.reviewStages 的整体结论及 issues；未通过时必须追加新任务并在 stage-register.members[].repairKeys 关联所有问题，保持相同 stageId、milestone、acceptance，使用新 roundId。已通过可规划下一个完整功能阶段。plan 只登记草案；stage-register 提交完整计划并自动结清本待办。不能将原任务重置为 ready，也不能将小脑初审当最终通过。全部目标完成时调用 finish-project；无法推进用 closeout outcome=blocked 报告原因。不得因空队列宣称完成。'+design};
 
 }
 function closeout(desktop, identity, input) {

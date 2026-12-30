@@ -3,7 +3,7 @@
 const crypto=require('node:crypto'),path=require('node:path');
 const {bindingKey}=require('./bindings.cjs');
 const {buildRebindInvitation}=require('./invitations.cjs');
-const roleOf=key=>['brain','reviewer'].includes(key)?key:'worker';
+const roleOf=key=>['brain','reviewer','ui_reviewer'].includes(key)?key:'worker';
 const workerOf=key=>key==='worker'?'default':key.startsWith('worker:')?key.slice(7):undefined;
 function create(store,root,input){
  const p=store.state.projects[input.projectId],old=p?.bindings?.[input.binding];

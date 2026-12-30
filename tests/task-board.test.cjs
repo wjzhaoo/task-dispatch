@@ -4,6 +4,25 @@ const modulePromise=import('../runtime/console-web/task-board.mjs');
 const task=(id,dependsOn=[],extra={})=>({id,title:id,state:'ready',dependsOn,attempts:[],...extra});
 const round=(id,stageId,ids,extra={})=>({id,stageId,state:'collecting',members:ids.map(taskId=>({taskId})),reviewTaskIds:ids,...extra});
 
+test('waiting for an optional designer is visible without a connection or an acting reviewer',async()=>{
+ const {buildBoard,taskProgress,taskStatus}=await modulePromise;
+ for (const scope of ['stage','task']) for (const connected of [true,false]) {
+  const a=task('A',[],{stageId:'S',stageHeld:scope==='stage',state:'review_ready'});
+  const pending={kind:'ui_review',scope,role:'ui_reviewer',taskId:'A',roundId:'R',attemptId:'ui',waitingForDesigner:true};
+  const r=round('R','S',['A'],scope==='stage'?{state:'ui_review',waitingForDesigner:true}:{});
+  const board=buildBoard({tasks:[a],uiReview:{mode:'independent',pending},reviewStages:{rounds:[r]},connections:connected?
+    [{role:'ui_reviewer',binding:'ui_reviewer',active:[{attemptId:'ui',taskId:'A',claimed:true}]}]:[]});
+  assert.equal(board.work.length,1);
+  const owner=board.workByTask.get('A');
+  assert.equal(owner.connection.role,'ui_reviewer');
+  assert.equal(owner.phase,'paused');
+  assert.equal(owner.claimed,false);
+  assert.equal(taskStatus(a,owner).text,'等待设计师接入');
+  assert.equal(taskProgress(a,board.reviews.get('A'),owner).text,'等待设计师接入');
+  if(scope==='stage')assert.equal(board.reviews.get('A').text,'等待设计师接入');
+ }
+});
+
 test('worker search uses the current assignment after reassignment',async()=>{
  const {buildBoard,matchesTask}=await modulePromise,b=buildBoard({tasks:[task('A',[],{plannedWorkerId:'economy',currentWorkerId:'specialist'})]});
  assert.equal(matchesTask(b.tasks[0],b,{query:'specialist'}),true);assert.equal(matchesTask(b.tasks[0],b,{query:'economy'}),false);

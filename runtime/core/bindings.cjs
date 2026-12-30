@@ -4,12 +4,13 @@ function workerId(value = 'default') {
   return value;
 }
 function bindingKey(identity) {
-  return ['brain','reviewer'].includes(identity.role) ? identity.role : workerId(identity.workerId) === 'default' ? 'worker' : 'worker:' + identity.workerId;
+  return ['brain','reviewer','ui_reviewer'].includes(identity.role) ? identity.role : workerId(identity.workerId) === 'default' ? 'worker' : 'worker:' + identity.workerId;
 }
 // Called inside the transaction that releases work. Registering standby never claims the next job.
 function restoreStandby(project, key, clientId) {
   const binding = project.bindings?.[key];
   if (!clientId || !binding?.wake || binding.clientId !== clientId || binding.continuationError || project.archivedAt || project.completedAt) return false;
+  if (project.uiJob?.claimedBy===clientId && bindingKey(project.uiJob)===key) return false;
   const owned = run => run?.claimedBy === clientId && !run.settled;
   if (Object.values(project.tasks).some(task => task.attempts.some(run => owned(run) && bindingKey(run) === key))) return false;
   if (key === 'brain') {

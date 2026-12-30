@@ -17,6 +17,13 @@ export function rebindStatus(invite) {
 }
 let createDialog, teamDialog, pendingCreate = null, createContext;
 
+function designReviewerSelect(id) {
+  return `<label>UI 设计审核员（可选）<select id="${id}" aria-describedby="${id}-hint">
+    <option value="disabled">不配置（默认）</option>
+    <option value="independent">配置独立 UI 设计审核员</option>
+  </select></label><p class="subtle" id="${id}-hint">未配置时跳过设计审核。启用后如设计师缺席，相关审核将等待接入或手动取消配置。</p>`;
+}
+
 function workerRow(worker, box) {
   const row = element('div', undefined, 'setup-worker');
   for (const [key, label, placeholder] of [['workerId', '执行员编号', '例如 worker-2'], ['capability', '能力标签', 'general / strong / economy'], ['responsibilities', '职责', '负责的工作']]) {
@@ -46,7 +53,7 @@ function revealInvalid(form) { form.addEventListener('invalid', event => { const
 export function openCreateTask({ api, onCreated, workspace = '', existing = false, projects = [] }) {
   if (!createDialog) {
     createDialog = element('dialog', undefined, 'setup-dialog'); createDialog.id = 'create-task-dialog';
-    createDialog.innerHTML = '<form id="setup-form"><div class="dialog-heading"><h2 id="setup-heading">创建目标</h2><button type="button" id="setup-close" aria-label="关闭创建目标">✕</button></div><p class="subtle">同一项目的目标按顺序执行；已有成员直接沿用，只邀请缺少的成员。</p><label>目标名称<input id="setup-title" required maxlength="120" placeholder="例如：完成游戏存档功能"></label><label>项目工作目录<input id="setup-workspace" list="setup-projects" required placeholder="已有项目目录的绝对路径" spellcheck="false"><datalist id="setup-projects"></datalist></label><label>目标与验收要求<textarea id="setup-objective" required maxlength="12000" rows="5" placeholder="说明要完成什么，以及如何判断完成"></textarea></label><p id="setup-reuse" class="impact" hidden>将沿用这个项目的成员和历史。新增目标先保存，点击开始后才加入执行队列。</p><div id="setup-new-team"><div class="setup-fixed"><span>大脑</span><span>初审端</span><span>执行员</span></div><p class="subtle">默认三名成员。平台及模型由各成员会话明确选择，通用执行员不预设模型档位。</p><details id="setup-advanced"><summary>高级成员设置</summary><div class="panel-heading"><h3>执行员</h3><button type="button" id="setup-add">添加执行员</button></div><div id="setup-workers"></div></details></div><p id="setup-error" class="setup-error" role="alert"></p><div class="dialog-actions"><button type="submit" class="primary" id="setup-submit" value="manual">创建目标</button></div><p class="subtle">创建后保持待开始。所有成员就绪后，在项目页面点击「开始」，即可执行或加入队列。</p></form>';
+    createDialog.innerHTML = '<form id="setup-form"><div class="dialog-heading"><h2 id="setup-heading">创建目标</h2><button type="button" id="setup-close" aria-label="关闭创建目标">✕</button></div><p class="subtle">同一项目的目标按顺序执行；已有成员直接沿用，只邀请缺少的成员。</p><label>目标名称<input id="setup-title" required maxlength="120" placeholder="例如：完成游戏存档功能"></label><label>项目工作目录<input id="setup-workspace" list="setup-projects" required placeholder="已有项目目录的绝对路径" spellcheck="false"><datalist id="setup-projects"></datalist></label><label>目标与验收要求<textarea id="setup-objective" required maxlength="12000" rows="5" placeholder="说明要完成什么，以及如何判断完成"></textarea></label><p id="setup-reuse" class="impact" hidden>将沿用这个项目的成员和历史。新增目标先保存，点击开始后才加入执行队列。</p><div id="setup-new-team"><div class="setup-fixed"><span>大脑</span><span>初审端</span><span>执行员</span></div><p class="subtle">默认三名成员。平台及模型由各成员会话明确选择，通用执行员不预设模型档位。</p><details id="setup-advanced"><summary>高级成员设置</summary>' + designReviewerSelect('setup-ui-mode') + '<div class="panel-heading"><h3>执行员</h3><button type="button" id="setup-add">添加执行员</button></div><div id="setup-workers"></div></details></div><p id="setup-error" class="setup-error" role="alert"></p><div class="dialog-actions"><button type="submit" class="primary" id="setup-submit" value="manual">创建目标</button></div><p class="subtle">创建后保持待开始。必需成员就绪后，在项目页面点击「开始」，即可执行或加入队列。</p></form>';
     document.body.append(createDialog); revealInvalid($('setup-form'));
   }
   const context = existing ? workspace : 'home';
@@ -60,7 +67,7 @@ export function openCreateTask({ api, onCreated, workspace = '', existing = fals
   const reusesProject = () => existing || projects.some(project => pathKey(project.workspace) === pathKey($('setup-workspace').value));
   const updateMode = () => {
     const reuse = reusesProject(); $('setup-reuse').hidden = !reuse; $('setup-new-team').hidden = reuse;
-    $('setup-workers').querySelectorAll('input,button').forEach(input => { input.disabled = reuse; });
+    $('setup-workers').querySelectorAll('input,button,select').forEach(input => { input.disabled = reuse; });
   };
   $('setup-workspace').oninput = updateMode; updateMode();
   $('setup-close').onclick = () => createDialog.close(); $('setup-error').textContent = '';
@@ -71,7 +78,7 @@ export function openCreateTask({ api, onCreated, workspace = '', existing = fals
     let payload;
     try {
       payload = { title: $('setup-title').value.trim(), workspace: $('setup-workspace').value.trim(), objective: $('setup-objective').value.trim(), startMode: 'manual',
-        ...(!reusesProject() ? { workers: readWorkers($('setup-workers')) } : {}) };
+        ...(!reusesProject() ? { workers: readWorkers($('setup-workers')), uiReviewMode:$('setup-ui-mode').value } : {}) };
     } catch (error) { $('setup-error').textContent = error.message; return; }
     const signature = JSON.stringify(payload);
     if (!pendingCreate || pendingCreate.signature !== signature) pendingCreate = { signature, payload: { commandId: crypto.randomUUID(), ...payload } };
@@ -91,9 +98,10 @@ export function openCreateTask({ api, onCreated, workspace = '', existing = fals
 export function openTeamSettings({ project, onSave }) {
   if (!teamDialog) {
     teamDialog = element('dialog', undefined, 'setup-dialog'); teamDialog.id = 'team-settings-dialog';
-    teamDialog.innerHTML = '<form id="team-form"><div class="dialog-heading"><h2>调整成员</h2><button id="team-close" type="button" aria-label="关闭调整成员">✕</button></div><p class="subtle">大脑与初审端保留；已有会话继续沿用，替换会话请使用改绑邀请。</p><div id="team-workers"></div><button id="team-add" type="button">添加执行员</button><p id="team-error" class="setup-error" role="alert"></p><div class="dialog-actions"><button type="submit" class="primary">保存成员配置</button></div></form>';
+    teamDialog.innerHTML = '<form id="team-form"><div class="dialog-heading"><h2>调整成员</h2><button id="team-close" type="button" aria-label="关闭调整成员">✕</button></div><p class="subtle">大脑与初审端保留；已有会话继续沿用，替换会话请使用改绑邀请。</p>' + designReviewerSelect('team-ui-mode') + '<div id="team-workers"></div><button id="team-add" type="button">添加执行员</button><p id="team-error" class="setup-error" role="alert"></p><div class="dialog-actions"><button type="submit" class="primary">保存成员配置</button></div></form>';
     document.body.append(teamDialog);
   }
+  $('team-ui-mode').value = project.team.uiReviewMode === 'independent' ? 'independent' : 'disabled';
   fillWorkers($('team-workers'), project.team.members.filter(member => member.role === 'worker'));
   $('team-error').textContent = ''; $('team-close').onclick = () => teamDialog.close();
   $('team-add').onclick = () => addWorker($('team-workers'), $('team-error'));
@@ -102,7 +110,7 @@ export function openTeamSettings({ project, onSave }) {
     const preventClose = event => event.preventDefault(); teamDialog.addEventListener('cancel', preventClose);
     try {
       const workers = readWorkers($('team-workers')); controls.forEach(control => { control.disabled = true; });
-      await onSave(workers); teamDialog.close();
+      await onSave(workers, $('team-ui-mode').value); teamDialog.close();
     } catch (error) { $('team-error').textContent = error.message; }
     finally { controls.forEach(control => { control.disabled = false; }); teamDialog.removeEventListener('cancel', preventClose); }
   };
@@ -116,9 +124,9 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
   if (!panel) { panel = element('section', undefined, 'panel team-panel'); panel.id = 'project-team'; $('stats').before(panel); }
   goalPanel.hidden = !project.team.managed;
   const team = project.team, goals = project.goals || [], queue = project.queue || [], blocked = !!project.readOnly || !!project.archivedAt || !!project.completedAt;
-  if (team.ready < team.total) { if (panel.nextElementSibling !== goalPanel) goalPanel.before(panel); }
+  if (!(team.requiredReady ?? (team.ready === team.total))) { if (panel.nextElementSibling !== goalPanel) goalPanel.before(panel); }
   else if (goalPanel.nextElementSibling !== panel) panel.before(goalPanel);
-  const goalSignature = JSON.stringify([goals, queue, project.activeGoalId, team.ready, team.total, project.paused, blocked]);
+  const goalSignature = JSON.stringify([goals, queue, project.activeGoalId, team.ready, team.total, team.requiredReady, project.paused, blocked]);
   if (goalPanel.dataset.signature !== goalSignature) {
     goalPanel.dataset.signature = goalSignature;
     const heading = element('div', undefined, 'panel-heading'), intro = element('div');
@@ -138,8 +146,8 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
       if (goal.summary) row.append(element('p', goal.summary));
       const actions = element('div', undefined, 'goal-actions'), error = element('p', '', 'setup-error'); error.setAttribute('role', 'alert');
       for (const [action, text] of goal.state === 'draft' ? [['start-goal', project.activeGoalId || queue.length ? '加入队列' : '开始'], ['cancel-goal', '取消目标']] : goal.state === 'queued' ? [['cancel-goal', '取消目标']] : []) {
-        const button = element('button', text, action === 'start-goal' ? 'primary' : ''); button.type = 'button'; const disabled = blocked || (action === 'start-goal' && (project.paused || team.ready !== team.total)); button.disabled = disabled;
-        if (action === 'start-goal' && disabled) button.title = project.paused ? '请先继续项目' : '所有成员就绪后才能开始';
+        const button = element('button', text, action === 'start-goal' ? 'primary' : ''); button.type = 'button'; const disabled = blocked || (action === 'start-goal' && (project.paused || !(team.requiredReady ?? (team.ready === team.total)))); button.disabled = disabled;
+        if (action === 'start-goal' && disabled) button.title = project.paused ? '请先继续项目' : '必需成员就绪后才能开始';
         button.onclick = async () => { button.disabled = true; try { await onGoalAction(project, goal, action); } catch (failure) { error.textContent = failure.message; } finally { button.disabled = disabled; } }; actions.append(button);
       }
       row.append(actions, error); list.append(row);
@@ -148,7 +156,7 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
     goalPanel.replaceChildren(heading, list);
   }
   const connectionActions = project.connections?.map(c => [c.binding, c.handoverPending, c.rebindInvitation]);
-  const signature = JSON.stringify([project.id, project.workspace, team, connectionActions, work.map(w => [w.connection.binding, w.phase, w.label, w.subject, w.claimed]), blocked]);
+  const signature = JSON.stringify([project.id, project.workspace, team, project.uiReview, connectionActions, work.map(w => [w.connection.binding, w.phase, w.label, w.subject, w.claimed]), blocked]);
   if (panel.dataset.signature === signature) return;
   const choices = new Map([...panel.querySelectorAll('select[data-member]')].map(item => [item.dataset.member, item.value]));
   const focused = document.activeElement?.dataset.member;
@@ -157,14 +165,14 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
   const heading = element('div', undefined, 'panel-heading'), intro = element('div');
   intro.append(element('h2', '项目成员'), element('p', `已就绪 ${team.ready} / ${team.total} · 后续目标直接复用，请将邀请分别发给对应会话。`)); heading.append(intro);
   const configure = element('button', '调整成员'); configure.type = 'button'; configure.disabled = blocked || !team.canConfigure;
-  configure.title = team.canConfigure ? '调整执行员配置' : '活动目标结束后可调整成员'; configure.onclick = () => onConfigure(project); heading.append(configure);
+  configure.title = team.canConfigure ? '调整执行员与 UI 审核配置' : '活动目标结束后可调整成员'; configure.onclick = () => onConfigure(project); heading.append(configure);
   const grid = element('div', undefined, 'team-grid');
   for (const member of team.members) {
     const activities = work.filter(w => w.connection.binding === member.binding), current = activities[0];
     const connection = project.connections?.find(c => c.binding === member.binding);
     const memberState = member.state === 'ready' ? 'joined' : member.state;
     const row = element('article', undefined, 'team-member ' + statusTone(current?.phase || memberState) + (current?.claimed ? ' is-working' : ''));
-    row.append(element('h3', member.role === 'brain' ? '大脑' : member.role === 'reviewer' ? '小脑初审' : member.workerId === 'default' ? '执行员' : '执行员 · ' + member.workerId),
+    row.append(element('h3', member.role === 'brain' ? '大脑' : member.role === 'reviewer' ? '小脑初审' : member.role === 'ui_reviewer' ? 'UI 设计审核员' : member.workerId === 'default' ? '执行员' : '执行员 · ' + member.workerId),
       element('p', member.responsibilities));
     const invite = connection?.rebindInvitation;
     if ((!current || member.state !== 'ready') && !(connection?.handoverPending && invite?.status === 'claimed')) {
@@ -209,6 +217,17 @@ export function renderTeam(project, { onInvite, onGoalAction, onConfigure, onMem
         button.onclick = () => onMemberAction(action, member.binding, connection?.rebindInvitation?.id); actions.append(button);
       }
       row.append(actions);
+    }
+    if (member.role === 'ui_reviewer' && !blocked) {
+      const pending = project.uiReview?.pending;
+      if (pending?.waitingForDesigner) {
+        const scope = pending.scope === 'stage' ? '整合版' : '任务 ' + pending.taskId;
+        row.append(element('p', scope + '设计审核已暂停。接入设计师后继续，或取消本项目的设计师配置。', 'subtle'));
+      }
+      const remove = element('button', '取消设计师配置');
+      remove.type = 'button';
+      remove.onclick = () => onMemberAction('disable-ui-review');
+      row.append(remove);
     }
     grid.append(row);
   }

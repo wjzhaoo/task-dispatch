@@ -54,7 +54,7 @@ function reconcile(dispatcher, projectId) {
   const nextId = project.goalQueue?.find(key => project.goals[key]?.state === 'queued');
   if (!nextId || !dispatcher.desktop) return;
   const team = require('./project-setup.cjs').team(dispatcher.desktop, project);
-  if (!team.total || team.ready !== team.total || !team.members.some(member => member.role === 'worker')) return;
+  if (!team.total || !team.requiredReady || !team.members.some(member => member.role === 'worker')) return;
   const now = at(), planningId = id();
   dispatcher.store.change(s => {
     const p = s.projects[projectId], next = p.goals[nextId];
@@ -76,7 +76,7 @@ function authorize(dispatcher, projectId, goalId, confirmed) {
   if (goal.startAuthorizedAt) return { ok: true, duplicate: true, goalId };
   if (p.paused) throw Error('项目已暂停，请先点击继续，再开始目标');
   const team = dispatcher.desktop && require('./project-setup.cjs').team(dispatcher.desktop, p);
-  if (!team?.total || team.ready !== team.total) throw Error('所有成员就绪后才能开始目标');
+  if (!team?.total || !team.requiredReady) throw Error('必需成员就绪后才能开始目标');
   dispatcher.store.change(s => {
     const q = s.projects[projectId], value = q.goals[goalId];
     value.startAuthorizedAt = at(); value.state = 'queued'; q.goalQueue.push(goalId);

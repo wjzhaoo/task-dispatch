@@ -13,6 +13,7 @@ function taskExecuting(p) {
   return Object.values(p.tasks).some(t=>['running','reviewing'].includes(t.state));
 }
 function taskInProgress(p) {
+  if (p.uiJob) return true;
   return Object.values(p.tasks).some(t=>['running','reviewing','uncertain'].includes(t.state) ||
     t.attempts?.some(a=>!a.settled)) ||
     Object.values(p.reviewStages||{}).some(b=>b.attempt && !b.attempt.settled);

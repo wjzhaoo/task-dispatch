@@ -16,7 +16,10 @@ function online(d, p) {
   return !!seen && seen.clientId===p.bindings?.reviewer?.clientId && !p.handovers?.reviewer;
 }
 function passed(t) {
-  return t.preReview?.verdict==='pass' && t.preReview.artifactId===t.artifactId;
+  // Only a separately held functional decision needs an actual UI verdict.
+  // Current team settings must not retroactively invalidate a settled version.
+  return t.preReview?.verdict==='pass' && t.preReview.artifactId===t.artifactId &&
+    (!t.functionReview || (t.uiReview?.verdict==='pass' && t.uiReview.artifactId===t.artifactId));
 }
 function disconnect(d,p,clientId,reason='reviewer_detached') {
   for(const t of Object.values(p.tasks)) {

@@ -1,6 +1,7 @@
 'use strict';
 const {bindingKey}=require('./bindings.cjs');
 function pendingWork(p,key) {
+  if (p.uiJob && bindingKey(p.uiJob)===key && (key!=='ui_reviewer' || p.uiJob.claimedBy)) return true;
   // [AI-added] 2026-09-22 10:20: Shared review ownership cannot expire or silently transfer.
   if(key==='brain' && (Object.values(p.reviewStages||{}).some(b=>b.attempt&&!b.attempt.settled) ||
       Object.values(p.brainActivities||{}).some(a=>!a.settled && !a.settledAt)))return true;
@@ -26,7 +27,12 @@ function recoverBinding(d,projectId,key,next,supersededClientId) {
       const q=s.projects[projectId],previous=q.bindings[key];
       q.bindingHistory||=[];
       q.bindingHistory.push({binding:key,clientId:previous.clientId,sessionId:previous.sessionId,replacedAt:recoveredAt,recovery:true});
+      if (q.uiJob && bindingKey(q.uiJob)===key && q.uiJob.claimedBy===old.clientId) {
+        q.uiJob.claimedBy=next.clientId;
+        q.uiJob.recoveredFromClientId=previous.clientId;
+      }
       q.bindings[key]=replacement(next);
+      require('./ui-review.cjs').rearm(q,key);
       if (key==='brain') for (const activity of Object.values(q.brainActivities||{})) {
         if (activity.clientId!==old.clientId || activity.settledAt || activity.settled) continue;
         activity.settled=true;activity.settledAt=recoveredAt;
@@ -58,6 +64,7 @@ function finish(d,projectId) {
         q.bindingHistory.push({binding:key,clientId:old.clientId,sessionId:old.sessionId,replacedAt:new Date().toISOString()});
         q.bindings[key]=replacement(next);
         delete q.handovers[key];
+        require('./ui-review.cjs').rearm(q,key);
         d.store.event(s,'desktop_handover_completed',{projectId,binding:key,from:old.clientId,to:next.clientId});
       });
       // [AI-added] 2026-09-17 11:46

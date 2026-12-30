@@ -7,11 +7,12 @@ const { snapshot, manifest, difference, changes, reservedNames, loadSnapshot, ig
 const { parseResult } = require('./contracts.cjs');
 const {workerId:validateWorkerId,bindingKey,capabilities:validateCapabilities,matches} = require('./bindings.cjs');
 const attempts = require('./attempts.cjs');
+const ui = require('./ui-review.cjs');
 class Desktop {
   constructor(dispatcher) { this.d = dispatcher; this.store = dispatcher.store; dispatcher.desktop = this; }
   attach({ workspace, role, clientId, token, sessionId, workerId, capabilities, replaceClientId, recover, confirmedStopped, managedRebind, rebindInvitationId, joinInvitationId, connection }) {
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200)) throw Error('Invalid sessionId');
-    if (!['brain', 'worker', 'reviewer'].includes(role)) throw Error('Role must be brain, worker or reviewer');
+    if (!['brain', 'worker', 'reviewer', 'ui_reviewer'].includes(role)) throw Error('Role must be brain, worker, reviewer or ui_reviewer');
     // [AI-added] 2026-09-16 21:34
     if(recover!==undefined||confirmedStopped!==undefined){
       if(recover!==true||confirmedStopped!==true)throw Error('Recovery requires recover=true and confirmedStopped=true');
@@ -43,6 +44,15 @@ class Desktop {
     }
     if(sessionId && Object.entries(p.bindings||{}).some(([k,b])=>k!==key&&(b.sessionId===sessionId||b.wake?.threadId===sessionId))) throw Error('Session already bound to another project role/worker');
     if(sessionId && Object.entries(p.handovers||{}).some(([k,b])=>k!==key&&b.sessionId===sessionId))throw Error('Session already waiting for another role/worker');
+    // Neither an initial join nor a handover can reuse a designer's identity
+    // for another role, regardless of the order in which the peers connect.
+    for (const group of [p.bindings,p.handovers]) {
+      for (const [other,b] of Object.entries(group||{})) {
+        if (other!==key && (other==='ui_reviewer' || role==='ui_reviewer') &&
+            (b.clientId===clientId || (typeof token==='string' && b.tokenHash===sha(token))))
+          throw Error('UI reviewer requires its own client');
+      }
+    }
     const old = p.bindings?.[key];
     if(old && replaceClientId && old.clientId!==clientId) {
       if(old.clientId!==replaceClientId)throw Error('Binding changed during handover; inspect current owner');
@@ -75,6 +85,10 @@ class Desktop {
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw Error('Expected random client token');
     this.store.change(s => {
       const q = s.projects[p.id]; q.bindings ||= {};
+      if (role==='ui_reviewer') {
+        if (q.webSetup && ui.mode(q)!=='independent') throw Error('请先在成员配置中启用独立 UI 审核员');
+        q.uiReviewMode='independent';
+      }
       q.bindings[key] = { clientId, tokenHash: sha(token), capabilities:caps, ...(sessionId ? {sessionId} : {}) };
       this.store.event(s, 'desktop_attached', { projectId: p.id, role, clientId });
     });
@@ -84,10 +98,10 @@ class Desktop {
     if (!token) throw Error('Missing desktop token');
     const hash = sha(token);
     for (const p of Object.values(this.store.state.projects)) for (const [key, b] of Object.entries(p.bindings || {})) {
-      if (b.tokenHash === hash) return { projectId:p.id,role:['brain','reviewer'].includes(key)?key:'worker',...(['brain','reviewer'].includes(key)?{}:{workerId:key==='worker'?'default':key.slice(7)}),clientId:b.clientId };
+      if (b.tokenHash === hash) return { projectId:p.id,role:['brain','reviewer','ui_reviewer'].includes(key)?key:'worker',...(['brain','reviewer','ui_reviewer'].includes(key)?{}:{workerId:key==='worker'?'default':key.slice(7)}),clientId:b.clientId };
     }
     if (allowPending) for (const p of Object.values(this.store.state.projects)) for (const [key,b] of Object.entries(p.handovers || {})) {
-      if (b.tokenHash === hash) return {projectId:p.id,role:['brain','reviewer'].includes(key)?key:'worker',...(['brain','reviewer'].includes(key)?{}:{workerId:key==='worker'?'default':key.slice(7)}),clientId:b.clientId,pending:true,tokenHash:hash};
+      if (b.tokenHash === hash) return {projectId:p.id,role:['brain','reviewer','ui_reviewer'].includes(key)?key:'worker',...(['brain','reviewer','ui_reviewer'].includes(key)?{}:{workerId:key==='worker'?'default':key.slice(7)}),clientId:b.clientId,pending:true,tokenHash:hash};
     }
     throw Error('Invalid desktop token');
   }
@@ -100,21 +114,29 @@ class Desktop {
   }
   detach(identity, target, targetRole) {
     this.assertBinding(identity);
-    if(targetRole!==undefined&&targetRole!=='reviewer')throw Error('Only reviewer can be selected with --role');
+    if(targetRole!==undefined&&!['reviewer','ui_reviewer'].includes(targetRole))throw Error('Only reviewer can be selected with --role');
     if(targetRole&&identity.role!=='brain')throw Error('Only brain can detach reviewer');
     if(targetRole&&target!==undefined)throw Error('Choose reviewer role or workerId, not both');
-    const key=targetRole==='reviewer'?'reviewer':target ? bindingKey({role:'worker',workerId:target}) : bindingKey(identity);
+    const key=targetRole || (target ? bindingKey({role:'worker',workerId:target}) : bindingKey(identity));
     if (key!==bindingKey(identity) && identity.role!=='brain') throw Error('Only brain can detach another worker');
     const p=this.store.state.projects[identity.projectId];
     if(!p.bindings[key])throw Error('Binding not found');
     if(p.handovers?.[key])throw Error('Binding has pending handover; complete it before detach');
     this.d.work.assertHandover(p.id);
-    const unfinished=require('./handover.cjs').pendingWork(p,key);
-    if(unfinished && key!=='reviewer') throw Error('Binding has an unfinished attempt; submit or block it before detach');
+    const unfinished=require('./handover.cjs').pendingWork(this.store.state.projects[p.id],key);
+    if(unfinished && key!=='reviewer' && key!=='ui_reviewer') throw Error('Binding has an unfinished attempt; submit or block it before detach');
     if(unfinished)this.d.work.require(p.id);
     this.store.transaction(()=>{
-      if(unfinished)require('./pre-review.cjs').disconnect(this.d,p,p.bindings.reviewer.clientId);
-      this.store.change(s=>{delete s.projects[p.id].bindings[key];this.store.event(s,'desktop_detached',{projectId:p.id,binding:key});});
+      if(unfinished && key==='reviewer')require('./pre-review.cjs').disconnect(this.d,p,p.bindings.reviewer.clientId);
+      this.store.change(s=>{
+        const q=s.projects[p.id];
+        delete q.bindings[key];
+        if (key==='ui_reviewer') {
+          // A disconnection preserves the configured role and its pending work.
+          ui.rearm(q,key,true);
+        }
+        this.store.event(s,'desktop_detached',{projectId:p.id,binding:key});
+      });
     });
     this.d.work.refresh();
     return {detached:true,binding:key};
@@ -184,6 +206,10 @@ class Desktop {
     if(this.d.pendingSettlements.size)return null;
     const p = this.store.state.projects[identity.projectId];
     if (p.paused || p.completedAt || p.recovery || require('./startup.cjs').waiting(p)) return null;
+    if(p.uiJob) {
+      const job=ui.claim(this,identity);
+      return job ? require('./resume-wake.cjs').received(this.store,identity,job) : null;
+    }
     if(identity.role==='brain' && require('./work-gate.cjs').taskExecuting(p))return null;
     const alert=identity.role==='brain'&&require('./brain-jobs.cjs').attention(p);
     const resumed = job => require('./resume-wake.cjs').received(this.store, identity, job);
@@ -202,7 +228,7 @@ class Desktop {
         if (q.bindings[key].armed) { q.bindings[key].armed = false; delete q.bindings[key].armedAt; }
       });
       const wakeHint = p.bindings[key].wake ? '\n\n此会话已启用自动唤醒。提交后按回执继续。parked:true 表示已登记待命，可以结束本回合。如果回执要求 park，实际调用并处理返回的 job。' : '';
-      return resumed({ projectId: p.id, goalId: t.goalId, taskId: t.id, attemptId: r.id, role: r.role, workerId: r.workerId, artifactId: r.artifactId, cwd: r.delivery.cwd, prompt: r.delivery.prompt + wakeHint });
+      return resumed({ projectId: p.id, goalId: t.goalId, taskId: t.id, attemptId: r.id, role: r.role, workerId: r.workerId, artifactId: r.artifactId, cwd: r.delivery.cwd, prompt: this.d.deliveryPrompt(p,t,r) + wakeHint });
     }
     if(identity.role==='brain'){
       const current=this.store.state.projects[p.id];
@@ -251,17 +277,17 @@ class Desktop {
         reviewStages:require('./stage-review.cjs').summary(p)
       }),
       handoverPending:!!p.handovers?.[bindingKey(identity)],
-      staffing:p.staffing||null, executionMode:'serial-shared-workspace',
+      uiReview:ui.summary(p), staffing:p.staffing||null, executionMode:'serial-shared-workspace',
       ...(p.webSetup ? { brief: require('./goals.cjs').brief(p), peerSetupManagedBy: 'web', ...require('./goals.cjs').summary(p) } : {}),
       planning:p.planning || null,
       startup:require('./startup.cjs').status(p),
-      workers:Object.entries(p.bindings||{}).filter(([k])=>!['brain','reviewer'].includes(k)).map(([key,b])=>({workerId:key==='worker'?'default':key.slice(7),sessionId:b.sessionId,capabilities:b.capabilities||[]})),
+      workers:Object.entries(p.bindings||{}).filter(([k])=>!['brain','reviewer','ui_reviewer'].includes(k)).map(([key,b])=>({workerId:key==='worker'?'default':key.slice(7),sessionId:b.sessionId,capabilities:b.capabilities||[]})),
       reviewerOnline:require('./pre-review.cjs').online(this.d,p),
       connections:Object.entries(p.bindings||{}).map(([key,b])=>({binding:key,sessionId:b.sessionId,wakeEnabled:!!b.wake,provider:b.provider||null,continuationError:b.continuationError||null,armed:!!b.armed,armedAt:b.armedAt||null,wakeState:b.armed?'standby_authorized':b.wake?'not_parked':'unconfigured'})),
       boundRoles: Object.keys(p.bindings || {}),
       tasks: Object.values(p.tasks).filter(t => !compact || ['blocked','uncertain','running','reviewing'].includes(t.state) || t.scopeRecovery || (t.scopeAlert&&!t.scopeAlert.acknowledged) ||
         (t.attention&&!t.attention.acknowledged) || (['ready','review_ready'].includes(t.state) && attempts.exhausted(t))).map(t => ({ id: t.id, goalId: t.goalId, title: t.title, state: t.state, dependsOn: t.dependsOn || [], supersedes:t.supersedes||[],resolution:t.resolution||null,contractRevision:t.contractRevision,stageId:t.stageId,roundId:t.roundId,stageHeld:!!t.stageHeld,
-        artifactId:t.artifactId,blockKind:t.blockKind,resumePhase:t.resumePhase,
+        uiReviewRequired:ui.required(p,t),uiReview:t.uiReview,uiCancelled:t.uiCancelled,artifactId:t.artifactId,blockKind:t.blockKind,resumePhase:t.resumePhase,
         error: t.error || null, scopeReturns:t.scopeReturns||0,scopeRecoveryPaths:t.scopeRecovery?.targets.map(x=>x.path),scopeAlert:t.scopeAlert||null, attention:t.attention||null, plannedWorkerId:t.plannedWorkerId,currentWorkerId:t.currentWorkerId,plannedRequiredCapability:t.plannedRequiredCapability,attemptCounts:attempts.counts(t),maxAttempts:t.maxAttempts,budgetExhausted:attempts.exhausted(t),requiredCapability:t.requiredCapability,waitingForWorker:t.state==='ready'&&!matches(p,t) })) };
   }
   finishProject(identity) {
@@ -276,6 +302,7 @@ class Desktop {
   settlementStep(identity, task) {
     const step = this.nextStep(identity, task);
     const p = this.store.state.projects[identity.projectId], binding = p.bindings?.[bindingKey(identity)];
+    if (ui.activeJob(p) && !ui.unavailable(p) && bindingKey(p.uiJob)===bindingKey(identity) && !p.paused) return {nextAction:'claim',nextInstruction:'请实际调用 claim 继续处理 UI 待办。'};
     if (binding?.clientId !== identity.clientId || !binding.wake || !binding.armed || binding.continuationError || this.d.pendingSettlements.size) return step;
     if (step.nextAction === 'attention') return { ...step, parked: true, nextInstruction: step.nextInstruction + ' 本会话已登记待命。' };
     if (!p.recovery && step.nextAction === 'park' && identity.role === 'brain' && require('./brain-jobs.cjs').next(p)) {
@@ -321,6 +348,8 @@ class Desktop {
     return {ok:!outside.length&&!unresolved.length&&!reserved.length,taskId,attemptId,advisory:true,changes:changed.slice(0,100),outOfScope:outside.slice(0,100),unresolvedRecovery:unresolved.slice(0,100),reservedNames:reserved.slice(0,100),counts:{changes:changed.length,outOfScope:outside.length,unresolvedRecovery:unresolved.length,reservedNames:reserved.length},truncated:[changed,outside,unresolved,reserved].some(a=>a.length>100)};
   }
   submit(identity, { taskId, attemptId, result, usage }) {
+    const auxiliary=ui.submit(this,identity,{taskId,attemptId,result,usage});
+    if(auxiliary) return auxiliary;
     if(identity.role==='brain')throw Error('Use stage-submit for whole-stage final acceptance');
     const p = this.store.state.projects[identity.projectId], t = p.tasks[taskId];
     const r = t?.attempts.find(a => a.id === attemptId);
@@ -334,6 +363,7 @@ class Desktop {
       throw Error('Attempt already settled or conflicting duplicate');
     }
     if (r !== t.attempts.at(-1)) throw Error('Stale attempt');
+    ui.validate(p,r,result);
     parseResult(text, { ...identity, taskId, attemptId, artifactId: r.artifactId });
     // [AI-added] 2026-09-22 09:20: A retry reuses the original receipt and original candidate.
     this.d.work.require(p.id);
@@ -387,6 +417,7 @@ class Desktop {
       const p = this.store.state.projects[identity.projectId];
       if (p.goals && old.goalId !== require('./goals.cjs').taskGoal(p, task.goalId)) throw Error('任务编号已用于其他目标，请使用当前目标前缀的新编号');
       for (const k of ['title','instructions','acceptance','allowedPaths']) if (JSON.stringify(old[k]) !== JSON.stringify(task[k])) throw Error('Conflicting task id');
+      if (ui.enabled(p) && !!old.uiReviewRequired!==!!task.uiReviewRequired) throw Error('Conflicting UI review flag');
       if (JSON.stringify(old.dependsOn) !== JSON.stringify(task.dependsOn || [])) throw Error('Conflicting dependencies');
       if (JSON.stringify(old.supersedes||[]) !== JSON.stringify(task.supersedes||[]) || (old.supersedeReason||null)!==(task.supersedeReason||null)) throw Error('Conflicting replacement relationship');
       if (old.plannedWorkerId !== (task.workerId||'default') || old.plannedRequiredCapability !== (task.requiredCapability??null)) throw Error('Conflicting worker assignment');

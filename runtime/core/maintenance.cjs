@@ -95,6 +95,7 @@ function planV2(dispatcher, now = Date.now()) {
   };
   const allRefs = task => {
     const refs = new Set();
+    for (const job of task.uiAttempts||[]) refs.add('reviews/'+job.id);
     artifact(refs, task.artifactId);
     artifact(refs, task.reviewBaselineId);
     for (const recovery of [task.scopeRecovery, ...task.attempts.map(run => run.scopeRecovery)]) {
@@ -111,6 +112,7 @@ function planV2(dispatcher, now = Date.now()) {
   };
   for (const project of Object.values(store.state.projects)) {
     const tasks = Object.values(project.tasks);
+    if(project.uiJob) protectedPaths.add('reviews/'+project.uiJob.id);
     const accepted = tasks.filter(terminal).sort((a, b) => Date.parse(resolutionTime(b) || b.attempts.at(-1)?.startedAt || 0) - Date.parse(resolutionTime(a) || a.attempts.at(-1)?.startedAt || 0));
     const keep = new Set(accepted.slice(0, cfg.keepLatestAccepted).map(task => task.id));
     const batches = Object.values(project.reviewStages || {});

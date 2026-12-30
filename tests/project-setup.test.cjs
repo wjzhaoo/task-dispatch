@@ -134,15 +134,167 @@ test('a copied PowerShell invitation runs safely from paths containing apostroph
   assert.equal(output.parked, true); assert.equal(output.projectId, created.projectId); assert.equal(x.verifies(), 1);
 });
 
-async function connectAll(x, created) {
+async function connectAll(x, created, { withoutDesigner = false } = {}) {
   const p = x.target.store.state.projects[created.projectId];
-  const specifications = setup.team(x.target.admin.desktop, p).members;
+  const specifications = setup.team(x.target.admin.desktop, p).members.filter(member => !withoutDesigner || member.role !== 'ui_reviewer');
   const run = (member, session = member.binding, withoutInvitation = false) => execFile(process.execPath, [client, 'connect', '--provider', 'codex', '--role', member.role,
     '--session-id', session, '--workspace', x.workspace, '--data', x.root, ...(withoutInvitation ? [] : ['--join-invitation', p.webSetup.invitations[member.binding]]),
     ...(member.role === 'worker' ? ['--worker-id', member.workerId, '--capability', member.capability] : [])], { cwd: x.workspace, windowsHide: true });
   const started = performance.now(), outputs = await Promise.all(specifications.map(async member => JSON.parse((await run(member)).stdout)));
   return { specifications, outputs, run, elapsed: performance.now() - started };
 }
+
+test('UI review is opt-in and older combined settings cannot create a UI invitation',async t=>{
+  const x=await fixture(t);
+  delete x.input.workers;
+  const created=await x.create(), p=()=>x.target.store.state.projects[created.projectId],desktop=x.target.admin.desktop;
+  const team=()=>setup.team(desktop,p());
+  assert.equal(team().uiReviewMode,'disabled');
+  assert.deepEqual(team().members.map(m=>m.role),['brain','reviewer','worker']);
+  assert.equal(team().members.find(m=>m.role==='reviewer').responsibilities,'功能与代码初审');
+  assert.doesNotMatch(JSON.stringify(setup.invitation(desktop,p(),x.root,'reviewer')),/兼任|UI 审核/);
+  assert.equal(setup.joinId(p(),'ui_reviewer'),null);
+  assert.throws(()=>desktop.attach({workspace:x.workspace,role:'ui_reviewer',clientId:'new-designer',token:'a'.repeat(64)}),/启用/);
+  x.input.uiReviewMode='combined';
+  assert.equal((await x.create()).goalId,created.goalId);
+  const workers=p().staffing.workers;
+  setup.configureTeam(desktop,p().id,workers,'independent');
+  const invite=setup.joinId(p(),'ui_reviewer');
+  assert.ok(invite);
+  assert.equal(team().total,4);
+  setup.configureTeam(desktop,p().id,workers,'disabled');
+  assert.equal(team().total,3);
+  assert.equal(setup.joinId(p(),'ui_reviewer'),null);
+  assert.throws(()=>desktop.attach({workspace:x.workspace,role:'ui_reviewer',clientId:'new-designer',token:'a'.repeat(64),joinInvitationId:invite}),/首次接入邀请无效/);
+  setup.configureTeam(desktop,p().id,workers,'independent');
+  assert.notEqual(setup.joinId(p(),'ui_reviewer'),invite);
+  setup.configureTeam(desktop,p().id,workers,'combined');
+  assert.equal(team().uiReviewMode,'disabled');
+  assert.equal(team().total,3);
+  assert.throws(()=>setup.configureTeam(desktop,p().id,workers,'other'),/未知 UI 审核模式/);
+});
+
+test('optional UI specialist joins via managed invitations and is not a startup dependency', async t => {
+  const x=await fixture(t);
+  x.input.uiReviewMode='independent';
+  const created=await x.create();
+  const p=()=>x.target.store.state.projects[created.projectId],desktop=x.target.admin.desktop;
+  const invitation=setup.invitation(desktop,p(),x.root,'ui_reviewer');
+  assert.match(JSON.stringify(invitation),/--role ui_reviewer/);
+  const peers=await connectAll(x,created);
+  const designer=peers.outputs.find(v=>v.role==='ui_reviewer');
+  assert.equal(designer.parked,true);
+  const designerId=desktop.authenticate(JSON.parse(fs.readFileSync(designer.credential,'utf8')).token);
+  assert.equal(designerId.role,'ui_reviewer');
+  assert.equal(desktop.status(designerId).workers.length,x.input.workers.length);
+  const brain=desktop.authenticate(JSON.parse(fs.readFileSync(peers.outputs[0].credential,'utf8')).token);
+  assert.throws(()=>setup.configureTeam(desktop,p().id,x.input.workers,'disabled'),/先解绑/);
+  desktop.detach(brain,undefined,'ui_reviewer');
+  const team=setup.team(desktop,p());
+  assert.equal(team.uiReviewMode,'independent');
+  assert.equal(team.requiredReady,true);
+  assert.equal(team.canStart,true);
+  assert.equal(team.ready,team.total-1);
+  setup.configureTeam(desktop,p().id,x.input.workers,'disabled');
+  assert.equal(setup.team(desktop,p()).uiReviewMode,'disabled');
+  assert.equal(setup.joinId(p(),'ui_reviewer'),null);
+  assert.throws(()=>setup.invitation(desktop,p(),x.root,'ui_reviewer'),/成员不在当前配置中/);
+  assert.equal(setup.team(desktop,p()).total,team.total-1);
+});
+
+async function waitingDesignReview(t,withoutDesigner=false) {
+  const x=await fixture(t);
+  delete x.input.workers;
+  x.input.uiReviewMode='independent';
+  const created=await x.create(),prefix='p/'+created.key+'/',desktop=x.target.admin.desktop;
+  const p=()=>x.target.store.state.projects[created.projectId],peers=await connectAll(x,created,{withoutDesigner});
+  const identity=role=>desktop.authenticate(JSON.parse(fs.readFileSync(peers.outputs.find(r=>r.role===role).credential,'utf8')).token);
+  const brain=identity('brain'),reviewer=identity('reviewer'),worker=identity('worker');
+  const overview=async()=> (await x.api(prefix+'overview')).json();
+  async function command(action,extra={}) {
+    const {instanceId,revision}=await overview();
+    return {commandId:crypto.randomUUID(),instanceId,revision,projectId:p().id,action,confirmed:true,...extra};
+  }
+  const post=async input=>(await x.api(prefix+'commands',input)).json();
+  const designer=p().bindings.ui_reviewer;
+  const invitation=p().webSetup.invitations.ui_reviewer;
+  if (!withoutDesigner) assert.equal((await post(await command('detach',{binding:'ui_reviewer',clientId:designer.clientId}))).ok,true);
+  assert.equal(p().uiReviewMode,'independent');
+  assert.equal((await post(await command('start-goal',{goalId:created.goalId}))).ok,true);
+  await x.target.monitor.wake.run();
+  const plan=desktop.claim(brain);
+  assert.match(plan.prompt,/uiReviewRequired/);
+  desktop.plan(brain,{id:'A',title:'背包',instructions:'实现背包',acceptance:'可浏览物品',allowedPaths:['view.txt'],workerId:'default',requiredCapability:'general',uiReviewRequired:true});
+  require('../runtime/core/stage-review.cjs').register(desktop,brain,{roundId:'R',stageId:'S',milestone:'背包',acceptance:'可浏览',members:[{taskId:'A'}]});
+  const drain=async()=>{
+    await Promise.all([...desktop.d.active.values()].map(item=>item.promise));
+    await x.target.monitor.wake.run();
+  };
+  await drain();
+  const w=desktop.claim(worker);
+  fs.writeFileSync(path.join(x.workspace,'view.txt'),'背包');
+  desktop.submit(worker,{taskId:'A',attemptId:w.attemptId,result:{projectId:p().id,taskId:'A',role:'worker',attemptId:w.attemptId,status:'submitted',checks:[],unverified:[],summary:'完成'}});
+  await drain();
+  const r=desktop.claim(reviewer);
+  desktop.submit(reviewer,{taskId:'A',attemptId:r.attemptId,result:{projectId:p().id,taskId:'A',role:'reviewer',attemptId:r.attemptId,artifactId:r.artifactId,verdict:'pass',findings:[],summary:'功能通过'}});
+  await drain();
+  const waiting=(await overview()).projects.find(item=>item.id===p().id);
+  assert.equal(waiting.team.canConfigure,false);
+  assert.equal(waiting.uiReview.pending.waitingForDesigner,true);
+  assert.ok(waiting.alerts.some(a=>a.code==='ui_waiting'));
+  assert.equal(desktop.claim(brain),null);
+  return {x,p,desktop,brain,worker,reviewer,drain,post,command,invitation,peers};
+}
+
+test('a late Web designer receives the pending version on connect and handles both reviews',async t=>{
+  const {x,p,desktop,brain,reviewer,drain,peers}=await waitingDesignReview(t,true);
+  const member=setup.team(desktop,p()).members.find(m=>m.role==='ui_reviewer');
+  assert.equal(member.connected,false);
+  const pending=p().uiJob;
+  const joined=JSON.parse((await peers.run(member,'late-designer')).stdout);
+  assert.equal(joined.job?.attemptId,pending.id,JSON.stringify([joined.nextAction,joined.job?.kind]));
+  assert.equal(joined.job.artifactId,pending.artifactId);
+  assert.equal(joined.job.role,'ui_reviewer');
+  const identity=desktop.authenticate(JSON.parse(fs.readFileSync(joined.credential,'utf8')).token);
+  function approve(job) {
+    const {taskId,attemptId,projectId,artifactId,role}=job;
+    return desktop.submit(identity,{taskId,attemptId,result:{projectId,taskId,attemptId,role,artifactId,verdict:'pass',summary:'界面通过',evidence:['背包 1280×720']}});
+  }
+  assert.equal(approve(joined.job).ok,true);
+  await drain();
+  assert.equal(desktop.claim(reviewer),null);
+  assert.equal(desktop.claim(brain),null);
+  const composite=desktop.claim(identity);
+  assert.equal(composite.scope,'stage');
+  assert.equal(approve(composite).ok,true);
+  await drain();
+  const stage=desktop.claim(brain);
+  assert.equal(stage.kind,'stage_review');
+  require('../runtime/core/stage-review.cjs').submit(desktop,brain,{roundId:stage.roundId,attemptId:stage.attemptId,result:require('./stage-fixture.cjs').finalResult(stage)});
+  assert.equal(p().tasks.A.state,'accepted');
+  assert.equal(p().turns,5);
+});
+
+test('operator can cancel the missing designer during an active Web goal without touching required peers',async t=>{
+  const {x,p,desktop,brain,worker,reviewer,drain,post,command,invitation}=await waitingDesignReview(t);
+  const blocked=await post(await command('disable-ui-review',{confirmed:false}));
+  assert.match(blocked.error,/确认/);
+  assert.ok(p().uiJob);
+  const cancel=await command('disable-ui-review');
+  assert.equal((await post(cancel)).ok,true);
+  assert.equal((await post(cancel)).duplicate,true);
+  await drain();
+  assert.equal(p().uiReviewMode,'disabled');
+  assert.equal(p().uiJob,undefined);
+  assert.equal(setup.joinId(p(),'ui_reviewer'),null);
+  assert.throws(()=>desktop.attach({workspace:x.workspace,role:'ui_reviewer',clientId:'late-designer',token:'a'.repeat(64),joinInvitationId:invitation}),/首次接入邀请无效/);
+  for (const peer of [brain,worker,reviewer]) assert.equal(desktop.assertBinding(peer).clientId,peer.clientId);
+  assert.equal(p().turns,3);
+  const stage=desktop.claim(brain);
+  assert.equal(stage.kind,'stage_review');
+  require('../runtime/core/stage-review.cjs').submit(desktop,brain,{roundId:stage.roundId,attemptId:stage.attemptId,result:require('./stage-fixture.cjs').finalResult(stage)});
+  assert.equal(p().tasks.A.state,'accepted');
+});
 
 test('members connect in parallel with one identity verification each, park automatically, and initial invites cannot replace an owner', async t => {
   const x = await fixture(t); x.input.startMode = 'manual';
@@ -170,7 +322,7 @@ test('a saved Web goal starts once with explicit authorization and survives serv
     return x.api(prefix + 'commands', { commandId: crypto.randomUUID(), instanceId: overview.instanceId, revision: overview.revision, projectId: created.projectId, goalId: created.goalId, action: 'start-goal', confirmed: true, ...extra });
   }
   assert.equal((await start({ confirmed: false })).status, 400);
-  const premature = await (await start()).json(); assert.equal(premature.ok, false); assert.match(premature.error, /所有成员就绪/);
+  const premature = await (await start()).json(); assert.equal(premature.ok, false); assert.match(premature.error, /必需成员就绪/);
   assert.equal(x.target.store.state.projects[created.projectId].startup.state, 'waiting');
   // CLI connection is covered above. Exercise startup through the real HTTP protocol here.
   const credentials = await Promise.all(setup.team(desktop, x.target.store.state.projects[created.projectId]).members.map(async member => {

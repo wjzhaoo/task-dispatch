@@ -159,16 +159,17 @@ class Monitor extends EventEmitter {
         // [AI-added] 2026-09-17 11:46
         const rebindInvitation=Object.values(p.rebindInvitations||{}).filter(invite=>invite.binding===key).sort((a,c)=>Date.parse(c.createdAt)-Date.parse(a.createdAt))[0];
         const active = Object.values(p.tasks).flatMap(t => (t.attempts || []).filter(a => !a.settled && bindingKey(a) === key).map(a => ({ taskId: t.id, attemptId: a.id, claimed: !!a.claimedBy, state: t.state })));
-        if(key==='brain')for(const b of Object.values(p.reviewStages||{}))if(b.attempt&&!b.attempt.settled)active.push({taskId:'阶段 '+b.stageId+' / '+b.id,attemptId:b.attempt.id,claimed:!!b.attempt.claimedBy,state:b.state});
+        if(p.uiJob && bindingKey(p.uiJob)===key)active.push({taskId:p.uiJob.taskId,attemptId:p.uiJob.id,claimed:!!p.uiJob.claimedBy,state:'reviewing'});
+        if(key==='brain')for(const b of Object.values(p.reviewStages||{}))if(b.state!=='ui_review'&&b.attempt&&!b.attempt.settled)active.push({taskId:'阶段 '+b.stageId+' / '+b.id,attemptId:b.attempt.id,claimed:!!b.attempt.claimedBy,state:b.state});
         return { id, binding: key, clientId: b.clientId, sessionId: b.sessionId, provider: b.provider || 'unknown',
-          role: ['brain','reviewer'].includes(key) ? key : 'worker', workerId: key.startsWith('worker:') ? key.slice(7) : key === 'worker' ? 'default' : undefined,
+          role: ['brain','reviewer','ui_reviewer'].includes(key) ? key : 'worker', workerId: key.startsWith('worker:') ? key.slice(7) : key === 'worker' ? 'default' : undefined,
           continuationError: clean(b.continuationError), wakeEnabled: !!b.wake, armed: !!b.armed, armedAt: b.armedAt || null, contact: contact || null, observation: observation || null,
           communication: contact && Date.now() - Date.parse(contact.lastRequestAt) < 60000 ? 'recent' : 'unknown',
           observationStale: !observation || Date.now() - Date.parse(observation.checkedAt) > 30000,
           handoverPending: !!p.handovers?.[key], rebindInvitation:rebindInvitation?pick(rebindInvitation,['id','status','expiresAt','clientId','recover']):null, active };
       });
-      const tasks = Object.values(p.tasks).map(t => ({ ...pick(t, ['id','goalId','title','state','completedAt','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld']), dependsOn: t.dependsOn || [],
-        supersedes:t.supersedes||[],resolution:t.resolution||null,
+      const tasks = Object.values(p.tasks).map(t => ({ ...pick(t, ['id','goalId','title','state','completedAt','error','maxAttempts','plannedWorkerId','currentWorkerId','plannedRequiredCapability','requiredCapability','blockKind','contractRevision','stageId','roundId','stageHeld','uiReviewRequired','uiReviewAdded','uiReviewReason']), dependsOn: t.dependsOn || [],
+        uiReview:require('./ui-review.cjs').visible(t.uiReview,clean),uiDetails:require('./ui-review.cjs').details(t,clean),supersedes:t.supersedes||[],resolution:t.resolution||null,
         attention: t.attention ? pick(t.attention, ['id','message','kind','createdAt','acknowledged','acknowledgedAt','waitReason','resolvedAt','remediationTaskId']) : null,
         budgetExhausted: attempts.exhausted(t), waitingForWorker: t.state === 'ready' && !matches(p, t),
         attempts: (t.attempts || []).map(a => ({ ...pick(a, ['id','role','workerId','provider','model','startedAt','claimedAt','settled','claimedBy']),
@@ -176,6 +177,12 @@ class Monitor extends EventEmitter {
           settledAt: a.settledAt, progress: pick(a.progress, ['at','stage','summary']), wakeNotice: a.wakeNotice ? {...pick(a.wakeNotice, ['status','at','error','marker','claimStatus']),reminder:pick(a.wakeNotice.reminder,['kind','count','status','marker','requestedAt','at','error']),manualReminder:pick(a.wakeNotice.manualReminder,['kind','status','marker','requestedAt','at','error'])} : {},
           usage: a.usage || a.observedUsage || null, usageStatus: require('./usage.cjs').observation(a) })) }));
       const alerts = [];
+      if (p.uiJob) {
+        const j=p.uiJob, pending=require('./ui-review.cjs').summary(p,clean).pending;
+        if (pending?.waitingForDesigner) alerts.push({code:'ui_waiting',taskId:j.taskId,message:pending.reason+'。设计审核已暂停，请接入独立会话或在项目成员中取消配置。'});
+        if (j.wakeNotice?.error) alerts.push({code:'wake',taskId:j.taskId,message:clean(j.wakeNotice.error)});
+        if (!j.claimedAt && attempts.exhausted(p.tasks[j.taskId])) alerts.push({code:'task_budget',taskId:j.taskId,message:'UI 审核等待追加任务额度'});
+      }
       for(const b of Object.values(p.reviewStages||{}))if(!require('./stage-review.cjs').ended(b)&&(b.error||b.wakeNotice?.error))alerts.push({code:'stage_attention',roundId:b.id,message:clean(b.error||b.wakeNotice.error)});
       const dispatch=require('./maintenance.cjs').dispatchStatus(this.d,p.id);
       if(dispatch.blocked && !p.completedAt && !p.archivedAt)alerts.push({code:'dispatch_blocked',message:clean(dispatch.reason)});
@@ -199,7 +206,7 @@ class Monitor extends EventEmitter {
       }
       for (const c of connections) {
         if(c.continuationError)alerts.push({code:'continuation',binding:c.binding,message:c.continuationError});
-        if(!c.wakeEnabled && !c.continuationError && ['brain','reviewer'].includes(c.role))alerts.push({code:'wake_missing',binding:c.binding,message:'尚未配置自动唤醒，请在原会话执行 resume 并核对回执。'});
+        if(!c.wakeEnabled && !c.continuationError && ['brain','reviewer','ui_reviewer'].includes(c.role))alerts.push({code:'wake_missing',binding:c.binding,message:'尚未配置自动唤醒，请在原会话执行 resume 并核对回执。'});
         // [AI-added] 2026-09-19: Wait-only platforms have no host probe, so request silence is
         // the only liveness signal. Long model turns are legitimate silence, hence the thresholds.
         if(!c.wakeEnabled && c.contact && !p.paused && !p.completedAt && !p.archivedAt && p.startup?.state!=='waiting'){
@@ -214,7 +221,7 @@ class Monitor extends EventEmitter {
         estimates:completionEstimates(p, { tasks, blocked:dispatch.blocked }),
         team: (this.wake?.desktop || this.d.desktop) ? require('./project-setup.cjs').team(this.wake?.desktop || this.d.desktop, p) : undefined,
         ...(p.webSetup ? { title: p.title, ...require('./goals.cjs').summary(p) } : {}),
-        usage:require('./usage.cjs').summary(this.store.state,p.id),reviewStages:require('./stage-review.cjs').summary(p),
+        uiReview:require('./ui-review.cjs').summary(p,clean),usage:require('./usage.cjs').summary(this.store.state,p.id),reviewStages:require('./stage-review.cjs').summary(p,clean),
         planning: p.planning ? { state: p.planning.state, needsAttention: !!p.planning.needsAttention } : null, connections, tasks, alerts };
     });
     return { instanceId: this.instanceId, runtimeVersion:this.runtimeVersion, pid:process.pid, revision: this.store.state.revision, cursor: this.sequence, observedAt: iso(), startedAt: this.startedAt,

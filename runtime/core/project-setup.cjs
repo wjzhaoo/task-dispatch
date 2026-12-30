@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { plainDirectory, desktopProjectId, sha } = require('./storage.cjs');
 const { staffing, bindingKey, supports } = require('./bindings.cjs');
 const goals = require('./goals.cjs');
+const ui = require('./ui-review.cjs');
 const defaultWorkers = () => [{ workerId: 'default', capability: 'general', responsibilities: '完成当前目标的实现与验证' }];
 
 function text(value, label, max) {
@@ -29,18 +30,18 @@ function validate(input) {
   const title = text(input.title, '目标名称', 120), objective = text(input.objective, '目标与验收要求', 12000);
   const startMode = input.startMode ?? 'manual';
   if (!['auto', 'manual'].includes(startMode)) throw Error('开始方式只支持 auto 或 manual');
-  return { commandId: input.commandId, workspace, title, objective, ...(input.workers !== undefined ? { workers: workers(input.workers) } : {}), startMode };
+  return { commandId: input.commandId, workspace, title, objective, ...(ui.parseMode(input.uiReviewMode)==='independent'?{uiReviewMode:'independent'}:{}), ...(input.workers !== undefined ? { workers: workers(input.workers) } : {}), startMode };
 }
 const fingerprint = setup => sha(JSON.stringify(setup));
-function invitationMap(selected, existing = {}) {
-  const keys = ['brain', 'reviewer', ...selected.map(w => bindingKey({ role: 'worker', workerId: w.workerId }))];
+function invitationMap(selected, existing = {}, mode) {
+  const keys = ['brain', 'reviewer', ...(mode==='independent'?['ui_reviewer']:[]), ...selected.map(w => bindingKey({ role: 'worker', workerId: w.workerId }))];
   return Object.fromEntries(keys.map(key => [key, existing[key] || randomUUID()]));
 }
 function fields(input) {
   const setup = validate(input), selected = setup.workers || defaultWorkers();
-  const value = { title: path.basename(setup.workspace), objective: setup.objective,
+  const value = { uiReviewMode:ui.parseMode(setup.uiReviewMode), title: path.basename(setup.workspace), objective: setup.objective,
     staffing: staffing({ rationale: '用户在 Web 管理端配置的成员与职责', workers: selected }),
-    webSetup: { commandId: setup.commandId, fingerprint: fingerprint(setup), createdAt: new Date().toISOString(), invitations: invitationMap(selected) },
+    webSetup: { commandId: setup.commandId, fingerprint: fingerprint(setup), createdAt: new Date().toISOString(), invitations: invitationMap(selected,{},setup.uiReviewMode) },
     goals: {}, goalQueue: [], activeGoalId: null };
   goals.add(value, setup, fingerprint(setup));
   return value;
@@ -74,7 +75,8 @@ function create(dispatcher, input) {
 }
 function members(p) {
   return [{ binding: 'brain', role: 'brain', responsibilities: '规划、派发与阶段终审' },
-    { binding: 'reviewer', role: 'reviewer', responsibilities: '独立初审' },
+    { binding: 'reviewer', role: 'reviewer', responsibilities: '功能与代码初审' },
+    ...(ui.enabled(p)?[{binding:'ui_reviewer',role:'ui_reviewer',optional:true,responsibilities:'单界面与整合版 UI 设计审核'}]:[]),
     ...(p.staffing?.workers || Object.keys(p.bindings || {}).filter(key => key === 'worker' || key.startsWith('worker:')).map(key => ({ workerId: key === 'worker' ? 'default' : key.slice(7), responsibilities: '完成已分配任务' }))).map(w => ({ ...w, role: 'worker', binding: bindingKey({ role: 'worker', workerId: w.workerId }) }))];
 }
 function joinId(p, key) {
@@ -87,7 +89,8 @@ function team(desktop, p) {
   const rows = members(p).map(member => {
     const b = p.bindings?.[member.binding];
     let state = 'ready', message = '已就绪';
-    if (!b) { state = 'missing'; message = '等待加入'; }
+    if (!b) { state = 'missing'; message = member.optional ? '尚未接入，设计审核将等待' : '等待加入'; }
+    else if (member.optional && b.uiOffline) { state='configuring'; message='设计审核暂停，等待独立会话恢复'; }
     else if (p.handovers?.[member.binding]) { state = 'configuring'; message = '等待安全交接'; }
     else if (b.continuationError) { state = 'configuring'; message = '续接配置未完成，请回原会话检查回执'; }
     else if (!supports(b, member.capability)) { state = 'configuring'; message = '执行能力与配置不符'; }
@@ -97,13 +100,14 @@ function team(desktop, p) {
     return { ...member, state, message, connected: !!b, provider: b?.provider || null,
       ...(!b && p.webSetup ? {joinPlatforms:require('./invitations.cjs').joinPlatforms(member.role)} : {}) };
   });
+  const requiredReady = rows.every(row=>row.optional || row.state==='ready');
   const ready = rows.filter(row => row.state === 'ready').length;
   let canConfigure = !!p.webSetup && !p.archivedAt && !p.completedAt;
   try { goals.assertTeamIdle(desktop.d, p); } catch { canConfigure = false; }
-  return { projectId: p.id, title: p.title, managed: !!p.webSetup, startup: p.startup?.state || 'waiting', members: rows, ready, total: rows.length,
-    canConfigure, canStart: (p.goals ? Object.values(p.goals).some(g => g.state === 'draft') : p.startup?.state !== 'started') && !p.paused && !p.completedAt && !p.archivedAt && !p.activeGoalId && rows.some(member => member.role === 'worker') && ready === rows.length };
+  return { projectId: p.id, title: p.title, managed: !!p.webSetup, startup: p.startup?.state || 'waiting', members: rows, ready, requiredReady, uiReviewMode:ui.mode(p), total: rows.length,
+    canConfigure, canStart: (p.goals ? Object.values(p.goals).some(g => g.state === 'draft') : p.startup?.state !== 'started') && !p.paused && !p.completedAt && !p.archivedAt && !p.activeGoalId && rows.some(member => member.role === 'worker') && requiredReady };
 }
-function configureTeam(desktop, projectId, input) {
+function configureTeam(desktop, projectId, input, uiReviewMode) {
   const p = desktop.store.state.projects[projectId];
   if (!p?.webSetup || p.archivedAt || p.completedAt) throw Error('项目不可用');
   goals.assertTeamIdle(desktop.d, p);
@@ -118,10 +122,12 @@ function configureTeam(desktop, projectId, input) {
     if (!old || old.capability !== w.capability || old.responsibilities !== w.responsibilities)
       delete keep[bindingKey({role:'worker',workerId:w.workerId})];
   }
-  const invitations = invitationMap(selected, keep);
-  if(JSON.stringify(p.staffing.workers)===JSON.stringify(selected) && JSON.stringify(invitations)===JSON.stringify(p.webSetup.invitations))return {ok:true,duplicate:true,workspace:p.workspace,staffing:p.staffing};
+  const mode=ui.parseMode(uiReviewMode ?? ui.mode(p));
+  if(mode==='disabled' && p.bindings?.ui_reviewer) throw Error('请先解绑 UI 设计审核员，或直接在成员卡片上选择「取消设计师配置」');
+  const invitations = invitationMap(selected, keep, mode);
+  if(mode===ui.mode(p) && JSON.stringify(p.staffing.workers)===JSON.stringify(selected) && JSON.stringify(invitations)===JSON.stringify(p.webSetup.invitations))return {ok:true,duplicate:true,workspace:p.workspace,staffing:p.staffing};
   const value = staffing({ rationale: '用户在 Web 管理端调整团队', workers: selected });
-  desktop.store.change(s => { s.projects[projectId].staffing = value; s.projects[projectId].webSetup.invitations = invitations; desktop.store.event(s, 'staffing_assessed', { projectId }); });
+  desktop.store.change(s => { s.projects[projectId].uiReviewMode=mode; s.projects[projectId].staffing = value; s.projects[projectId].webSetup.invitations = invitations; desktop.store.event(s, 'staffing_assessed', { projectId }); });
   return { ok: true, workspace:p.workspace, staffing: value };
 }
 function invitation(desktop, p, root, key) {

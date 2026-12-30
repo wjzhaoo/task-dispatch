@@ -14,7 +14,7 @@ export const statusTone = state => 'tone-' + (Object.hasOwn(tones, state) ? tone
 
 export function endpointName(connection) {
   const role = connection.role === 'worker' ? '执行员 ' + (connection.workerId || 'default')
-    : connection.role === 'reviewer' ? '小脑初审' : '大脑';
+    : connection.role === 'reviewer' ? '小脑初审' : connection.role === 'ui_reviewer' ? 'UI 设计审核员' : '大脑';
   return [connection.provider?.toUpperCase(), role].filter(Boolean).join(' · ');
 }
 
@@ -23,17 +23,27 @@ export function endpointName(connection) {
 function currentWork(project, tasks, rounds) {
   const byAttempt = new Map(rounds.filter(r => r.attempt && !r.attempt.settled).map(r => [r.attempt.id, r]));
   const items = [];
+  const waiting = project.uiReview?.pending?.waitingForDesigner && project.uiReview.pending;
+  if (waiting) {
+    const task = tasks.get(waiting.taskId);
+    const designer = project.connections?.find(c => c.role === 'ui_reviewer');
+    items.push({connection:designer || {role:'ui_reviewer',binding:'ui_reviewer'},phase:'paused',claimed:false,ui:true,
+      label:'等待设计师接入',subject:waiting.scope==='stage' ? '整合版 · '+waiting.roundId : [waiting.taskId,task?.title].filter(Boolean).join(' · '),
+      taskIds:[waiting.taskId]});
+  }
   for (const c of project.connections || []) {
     for (const active of c.active || []) {
+      if (waiting && active.attemptId===waiting.attemptId) continue;
       const round = c.role === 'brain' && byAttempt.get(active.attemptId), task = tasks.get(active.taskId);
       const preparing = round?.state === 'preparing', blocked = round?.state === 'blocked';
       const claimed = !!active.claimed && !preparing && !blocked;
       const phase = blocked ? 'blocked' : preparing ? 'preparing' : !claimed ? 'unclaimed'
-        : c.role === 'worker' ? 'running' : c.role === 'reviewer' ? 'reviewing' : 'final';
-      const label = ({ blocked:'终审受阻', preparing:'准备终审', unclaimed:'待领取', running:'执行中', reviewing:'初审中', final:'终审中' })[phase];
+        : c.role === 'worker' ? 'running' : ['reviewer','ui_reviewer'].includes(c.role) ? 'reviewing' : 'final';
+      const ui = project.uiReview?.pending;
+      const label = ui && ui.attemptId===active.attemptId ? (claimed?'':'待领取 · ')+({ui_evidence:'补充画面',ui_review:ui.scope==='stage'?'整体 UI 审核':'UI 审核',ui_decision:'UI 裁决'})[ui.kind] : ({ blocked:'终审受阻', preparing:'准备终审', unclaimed:'待领取', running:'执行中', reviewing:'初审中', final:'终审中' })[phase];
       const ids = round ? (round.reviewTaskIds || round.members.map(m => m.taskId)).filter(id => tasks.get(id)?.stageId === round.stageId)
         : task ? [task.id] : [];
-      items.push({ connection:c, phase, label, claimed, taskIds:ids, stageId:round?.stageId, stageAttempt:round?.attempt,
+      items.push({ connection:c, phase, label, claimed, ...(ui && ui.attemptId===active.attemptId?{ui:true}:{}), taskIds:ids, stageId:round?.stageId, stageAttempt:round?.attempt,
         subject:round ? `${round.stageId} · ${round.milestone || round.id}` : task ? `${task.id} · ${task.title}` : active.taskId });
     }
     if (c.role !== 'brain') continue;
@@ -49,11 +59,12 @@ function currentWork(project, tasks, rounds) {
 
 export function reviewStatus(round) {
   if (!round) return { key:'draft', text:'需大脑终审 · 未登记阶段' };
+  if (round.waitingForDesigner) return {key:'paused', text:'等待设计师接入'};
   if (round.verdict === 'pass') return { key:'passed', text:'大脑终审通过' };
   if (round.verdict === 'blocked') return { key:'blocked', text:'大脑终审受阻' };
   if (round.round > 1 && round.state === 'collecting') return { key:'repair', text:'待补修后大脑复审' };
   if (round.state === 'completed') return { key:'repair', text:'大脑退回 · 待补修复审' };
-  return { key:round.state, text:({ reviewing:'大脑终审中', ready:'待大脑领取终审', preparing:'准备大脑终审', blocked:'大脑终审受阻' })[round.state] || '需大脑阶段终审' };
+  return { key:round.state, text:({ ui_review:'整合版 UI 审核中', reviewing:'大脑终审中', ready:'待大脑领取终审', preparing:'准备大脑终审', blocked:'大脑终审受阻' })[round.state] || '需大脑阶段终审' };
 }
 
 export function buildBoard(project = {}) {
@@ -259,6 +270,7 @@ function pill(text, cls = '') { return el('span', text, 'board-pill ' + cls); }
 function reviewPill(status) { return pill(status.text, statusTone(status.key === 'reviewing' ? 'final' : status.key)); }
 export function taskStatus(task, work) {
   if (terminal(task)) return { key:task.state, text:stateLabels[task.state] };
+  if (work?.ui) return {key:work.phase,text:work.label};
   if (task.stageHeld) return { key:'held', text:'初审通过' };
   if (work?.phase === 'unclaimed' && ['running','reviewing'].includes(task.state)) {
     return { key:'unclaimed', text:task.state === 'reviewing' ? '待小脑领取' : '待执行员领取' };
@@ -307,7 +319,7 @@ export function taskProgress(task, review, work) {
     : ['blocked','uncertain'].includes(task.state) && last?.role === 'reviewer' ? 1 : 0;
   const report = active && last.progress?.stage ? last.progress : null;
   let text = taskStatus(task, work).text;
-  if (terminal(task)) return { phase, text, report };
+  if (terminal(task) || work?.ui) return { phase, text, report };
   if (task.stageHeld) text = review?.key === 'collecting' ? '等待同阶段任务完成' : review?.text || '等待阶段终审';
   else if (active && report) text = reportText(report);
   else if (active && (last.claimedAt || last.claimedBy)) text = '已领取，暂无进度上报';

@@ -6,6 +6,8 @@ const {deliver:deliverNotice} = require('../../packages/session-wake/core/delive
 // The dispatcher runs one attempt at a time in a shared workspace. Continue may also find a claimed planning job.
 function owner(project) {
   if (project.recovery) return; // The saved intent advances on the next service tick.
+  if (project.uiJob && require('./ui-review.cjs').unavailable(project)) return;
+  if (project.uiJob?.claimedBy) return {key:bindingKey(project.uiJob),clientId:project.uiJob.claimedBy,workId:project.uiJob.id};
   for (const task of Object.values(project.tasks)) {
     const run = task.attempts.at(-1);
     if (run?.claimedBy && !run.settled && run.delivery && ['running', 'reviewing'].includes(task.state)) {

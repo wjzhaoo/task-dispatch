@@ -77,12 +77,12 @@ class Admin {
     }
     if (v.instanceId !== this.monitor.instanceId || v.revision !== this.monitor.store.state.revision) throw Error('状态已变化，请刷新后重试');
     // [AI-added] 2026-09-17 18:54: Include bounded task reminder recovery in guarded admin commands.
-    const allowed = ['start-goal','cancel-goal','configure-team','start-work','pause','resume','retry','task-budget','finish-project','reopen-project','cleanup-preview','cleanup-apply','stop','detach','assign','wake-retry','wake-remind','rebind-invite','rebind-cancel','lifecycle-preview','archive-project','restore-project','delete-project','reset-task'];
+    const allowed = ['start-goal','cancel-goal','configure-team','disable-ui-review','start-work','pause','resume','retry','task-budget','finish-project','reopen-project','cleanup-preview','cleanup-apply','stop','detach','assign','wake-retry','wake-remind','rebind-invite','rebind-cancel','lifecycle-preview','archive-project','restore-project','delete-project','reset-task'];
     if (!allowed.includes(v.action)) throw Error('不支持的管理操作');
     const p = this.monitor.store.state.projects[v.projectId];
     if (!['cleanup-preview','cleanup-apply','stop'].includes(v.action) && !p) throw Error('项目不存在');
     if (p?.archivedAt && !['restore-project','delete-project','lifecycle-preview'].includes(v.action)) throw Error('请先恢复已归档项目');
-    if (['start-goal','cancel-goal','configure-team','start-work','pause','resume','task-budget','assign','reopen-project','stop','cleanup-apply','detach','retry','finish-project','wake-retry','wake-remind','rebind-invite','rebind-cancel'].includes(v.action) && v.confirmed !== true) throw Error('必须确认此操作影响');
+    if (['start-goal','cancel-goal','configure-team','disable-ui-review','start-work','pause','resume','task-budget','assign','reopen-project','stop','cleanup-apply','detach','retry','finish-project','wake-retry','wake-remind','rebind-invite','rebind-cancel'].includes(v.action) && v.confirmed !== true) throw Error('必须确认此操作影响');
     const receipt = { fingerprint, state: 'pending', at: new Date().toISOString() };
     this.commands.set(v.commandId, receipt);
     // Keep completed receipts bounded; never evict an unresolved operation.
@@ -94,7 +94,8 @@ class Admin {
       switch (v.action) {
         case 'start-goal': result = require('./core/goals.cjs').authorize(this.d, p.id, v.goalId, v.confirmed); break;
         case 'cancel-goal': result = require('./core/goals.cjs').cancel(this.d, p.id, v.goalId); break;
-        case 'configure-team': result = require('./core/project-setup.cjs').configureTeam(this.desktop, p.id, v.workers); break;
+        case 'disable-ui-review': result = require('./core/ui-review.cjs').disable(this.d,p.id); break;
+        case 'configure-team': result = require('./core/project-setup.cjs').configureTeam(this.desktop, p.id, v.workers, v.uiReviewMode); break;
         case 'start-work': {
           if (p.goals) {
             const drafts = Object.values(p.goals).filter(goal => goal.state === 'draft');
@@ -102,7 +103,7 @@ class Admin {
             result = require('./core/goals.cjs').authorize(this.d, p.id, goalId, v.confirmed); break;
           }
           const team = require('./core/project-setup.cjs').team(this.desktop, p);
-          if (!team.canStart) throw Error('暂不能开始，请核对所有成员已就绪、项目未暂停且尚未开始');
+          if (!team.canStart) throw Error('暂不能开始，请核对必需成员已就绪、项目未暂停且尚未开始');
           result = require('./core/startup.cjs').start(this.desktop, { projectId: p.id, role: 'brain', clientId: p.bindings.brain.clientId }, { confirmed: true });
           this.monitor.wake.next = 0;
           break;
@@ -122,7 +123,7 @@ class Admin {
           const b = p.bindings?.[v.binding];
           if (!b || b.clientId !== v.clientId) throw Error('绑定已变化');
           // Explicit operator authority uses the same unfinished-attempt guard as self-detach.
-          const role = ['brain','reviewer'].includes(v.binding) ? v.binding : 'worker';
+          const role = ['brain','reviewer','ui_reviewer'].includes(v.binding) ? v.binding : 'worker';
           result = this.desktop.detach({ projectId: p.id, clientId: b.clientId, role, ...(role === 'worker' ? { workerId: v.binding === 'worker' ? 'default' : v.binding.slice(7) } : {}) }); break;
         }
         case 'assign': {

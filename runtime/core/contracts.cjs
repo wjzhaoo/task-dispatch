@@ -71,8 +71,9 @@ function prompt(project, task, run, readPrior) {
       recoveryGuidance:run.role==='worker'?task.recoveryGuidance:undefined,
       userConstraints:require('./constraints.cjs').rules(project,task.goalId), constraintDecisions:task.constraintDecisions,
       contractRevision:run.contractRevision, supersedes:task.supersedes||[] }, scopeRecovery:run.scopeRecovery||null, previousFindings: task.findings || [], ...(history.length ? {reviewHistory:history} : {}), artifactId: run.artifactId || null, changedFiles: task.changedFiles || [], workerReport: task.workerReport || null, preReview:task.preReview||null, validation:run.validation||null }),
-    run.role==='reviewer' ? '你负责初审：检查验收、明显缺陷、证据完整性。pass 只标记初审通过并释放阶段内依赖，全部初审通过才交大脑阶段终审；needs_fix 按原契约返修。不得新增、删除、修改任务、依赖或验收条件；计划缺漏或契约冲突必须 blocked 上报大脑。heartbeat 或 progress 可用于展示进度，但不是审核所有权租约。' : '',
+    run.role==='reviewer' ? '你负责初审：检查验收、明显缺陷、证据完整性。needs_fix 按原契约返修。不得新增、删除、修改任务、依赖或验收条件；计划缺漏或契约冲突必须 blocked 上报大脑。heartbeat 或 progress 可用于展示进度，但不是审核所有权租约。' : '',
     '最终回复必须是单个 JSON 对象，不加解释；替换下面示例的枚举选项与描述。', JSON.stringify(contract),
+    require('./ui-review.cjs').instructions(project,task,run),
     '若 validation.mode 为 static，只做文档审核，未运行测试；否则若提供 validation，服务已在独立目录运行配置的检查，完整输出在候选 .dispatch-evidence/validation.json。核对命令是否覆盖验收及退出码；这是独立执行证据，不是执行员自报。不需要在无依赖的只读候选重复运行同一检查。依赖或验证环境缺失返回 blocked 并设置 blockKind:environment；业务缺陷返回 needs_fix。',
   ].join('\n\n');
 }

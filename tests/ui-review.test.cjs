@@ -1,0 +1,473 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const fs=require('node:fs');
+const {setup}=require('./stage-fixture.cjs');
+const ui=require('../runtime/core/ui-review.cjs');
+const pass={verdict:'pass',summary:'视觉层次清楚',findings:[],suggestions:['微调间距'],evidence:['实测 1280x720 背包']};
+const issue={key:'quality',message:'普通与稀有颜色相同，需区分品质'};
+const defect={...pass,summary:'品质混淆',verdict:'needs_fix',findings:[issue]};
+function attach(f,token='c') {
+  f.identities.ui_reviewer=f.desktop.attach({workspace:f.workspace,role:'ui_reviewer',clientId:'designer-'+token,token:token.repeat(64)});
+}
+function send(f,j,info={}) {
+  assert.ok(j,'Expected a job');
+  const {projectId,role,taskId,attemptId,artifactId}=j;
+  const result={projectId,taskId,attemptId,role,artifactId,...info};
+  return f.desktop.submit(f.identities[role],{taskId,attemptId,result});
+}
+async function start(f,{independent=true,added=false,dependent=false}={}) {
+  if(independent)attach(f);
+  f.task('A',{uiReviewRequired:!added});
+  if(dependent)f.task('B',{dependsOn:['A']});
+  f.register(f.definition(dependent?['A','B']:['A']));
+  const w=await f.claim('worker');
+  fs.writeFileSync(path.join(f.workspace,'A.txt'),'背包');
+  send(f,w,{status:'submitted',summary:'done',checks:[],unverified:[],uiReviewAdded:added,uiEvidence:['背包']});
+  return f.claim('reviewer');
+}
+test('default team has no UI obligations, even with stale task and worker flags',async t=>{
+  const f=await setup(t);
+  assert.deepEqual(ui.summary(f.p()),{mode:'disabled',pending:null});
+  const planning=require('../runtime/core/planning.cjs');
+  const brainPrompt=planning.job({...f.p(),planning:{kind:'initial',state:'pending'}}).prompt;
+  assert.doesNotMatch(brainPrompt,/uiReviewRequired/);
+  f.task('A',{uiReviewRequired:true,maxAttempts:3});
+  assert.ok(f.task('A',{maxAttempts:3}).duplicate);
+  f.register(f.definition(['A']));
+  const worker=await f.claim('worker');
+  assert.doesNotMatch(worker.prompt,/uiReview|uiEvidence|UI 审核/);
+  fs.writeFileSync(path.join(f.workspace,'A.txt'),'背包');
+  send(f,worker,{status:'submitted',summary:'done',checks:[],unverified:[],uiReviewAdded:true,uiEvidence:['背包']});
+  const j=await f.claim('reviewer');
+  assert.doesNotMatch(j.prompt,/uiReview|uiEvidence|UI 审核|兼任/);
+  assert.throws(()=>ui.preview(f.desktop,f.identities.reviewer,j),/No claimed/);
+  send(f,j,{...pass,uiReview:{...defect}});
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  assert.doesNotMatch(brain.prompt,/UI 审核/);
+  f.final(brain);
+  const p=f.p(),a=p.tasks.A;
+  assert.equal(a.state,'accepted');
+  for(const key of ['uiReviewRequired','uiReviewAdded','uiReview','functionReview','uiAttempts','uiSkipped'])
+    assert.equal(a[key],undefined,key);
+  assert.equal(a.preReview.uiReview,undefined);
+  assert.equal(p.reviewStages.R1.uiReview,undefined);
+  assert.equal(p.turns,3);
+  assert.equal(f.store.state.events.some(e=>e.type.startsWith('ui_')),false);
+});
+test('independent designer reviews a worker-marked task and the composite before final acceptance',async t=>{
+  const f=await setup(t),r=await start(f,{added:true});
+  assert.match(r.prompt,/仅提交功能/);
+  assert.throws(()=>ui.preview(f.desktop,f.identities.reviewer,r),/No claimed/);
+  send(f,r,{...pass,uiReview:pass});
+  assert.equal(await f.claim('reviewer'),null);
+  const j=await f.claim('ui_reviewer');
+  assert.equal(j.scope,'task');
+  const copy=ui.preview(f.desktop,f.identities.ui_reviewer,j);
+  assert.notEqual(copy.cwd,j.cwd);
+  fs.writeFileSync(path.join(copy.cwd,'A.txt'),'preview');
+  assert.equal(fs.readFileSync(path.join(j.cwd,'A.txt'),'utf8'),'背包');
+  send(f,j,pass);
+  assert.equal(await f.claim('brain'),null);
+  const stage=await f.claim('ui_reviewer');
+  assert.equal(stage.scope,'stage');
+  send(f,stage,pass);
+  assert.ok(send(f,stage,pass).duplicate);
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  f.final(brain);
+  assert.equal(f.p().tasks.A.state,'accepted');
+  assert.equal(f.p().tasks.A.uiReviewAdded,true);
+  assert.equal(f.p().turns,5);
+  const projection=require('../runtime/core/dashboard.cjs').persistedProject(f.p(),{online:true});
+  assert.equal(projection.tasks[0].uiReview.summary,pass.summary);
+  assert.equal(projection.reviewStages.rounds[0].uiReview.verdict,'pass');
+  const {Monitor}=require('../runtime/core/monitor.cjs');
+  const monitor=new Monitor(f.store,f.d,{desktop:f.desktop});
+  try {
+    const live=monitor.snapshot().projects[0];
+    assert.deepEqual(live.tasks[0].uiReview.suggestions,['微调间距']);
+    assert.equal(live.uiReview.mode,'independent');
+  } finally { monitor.close(); }
+});
+test('missing designer holds the same task until connection without charging the wait',async t=>{
+  const f=await setup(t);
+  f.store.change(s=>{s.projects.p.uiReviewMode='independent';});
+  const r=await start(f,{independent:false,dependent:true});
+  send(f,r,pass);
+  const job=f.p().uiJob;
+  assert.equal(job.role,'ui_reviewer');
+  assert.equal(ui.summary(f.p()).pending.waitingForDesigner,true);
+  assert.match(ui.summary(f.p()).pending.reason,/未接入/);
+  assert.equal(f.p().tasks.A.stageHeld,undefined);
+  assert.equal(f.p().paused,false);
+  assert.equal(await f.claim('reviewer'),null);
+  assert.equal(await f.claim('worker'),null);
+  assert.equal(await f.claim('brain'),null);
+  assert.equal(f.p().turns,2);
+  f.d.recover();
+  assert.equal(f.p().uiJob.id,job.id);
+  attach(f);
+  const designer=await f.claim('ui_reviewer');
+  assert.equal(designer.attemptId,job.id);
+  send(f,designer,pass);
+  assert.equal((await f.claim('worker')).taskId,'B');
+});
+test('manual cancellation releases the existing functional verdict and removes UI from later work',async t=>{
+  const f=await setup(t);
+  f.store.change(s=>{s.projects.p.uiReviewMode='independent';});
+  const r=await start(f,{independent:false,dependent:true});
+  send(f,r,pass);
+  const hash=f.p().reviewStages.R1.contractHash;
+  assert.equal(ui.disable(f.d,'p').uiReviewMode,'disabled');
+  assert.equal(ui.disable(f.d,'p').duplicate,true);
+  assert.equal(f.p().uiJob,undefined);
+  assert.equal(f.p().tasks.A.stageHeld,true);
+  assert.equal(f.p().tasks.A.uiReview,undefined);
+  assert.match(f.p().tasks.A.uiCancelled,/取消/);
+  assert.equal(f.p().turns,2);
+  await f.execute('B');
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  assert.equal(brain.contractHash,hash);
+  f.final(brain);
+  assert.equal(f.p().tasks.A.state,'accepted');
+  assert.equal(f.p().tasks.B.state,'accepted');
+});
+test('old combined settings ignore stale prompts without changing a frozen stage contract',async t=>{
+  const f=await setup(t);
+  f.store.change(s=>{s.projects.p.uiReviewMode='independent';});
+  f.task('A',{uiReviewRequired:true,maxAttempts:5});
+  f.register(f.definition(['A']));
+  const contract=f.p().reviewStages.R1.contractHash;
+  const worker=await f.claim('worker');
+  await f.submit(worker);
+  f.store.change(s=>{
+    const p=s.projects.p,run=p.tasks.A.attempts.at(-1);
+    p.uiReviewMode='combined';
+    run.uiSeparate=false;
+    delete run.delivery.uiReviewMode;
+    run.delivery.prompt='本次兼任 UI 审核员。需要 uiReview';
+  });
+  f.d.recover();
+  assert.equal(ui.mode(f.p()),'disabled');
+  const r=await f.claim('reviewer');
+  assert.doesNotMatch(r.prompt,/兼任|uiReview|UI 审核/);
+  send(f,r,pass);
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  assert.equal(brain.contractHash,contract);
+  f.final(brain);
+  assert.equal(f.p().tasks.A.state,'accepted');
+  assert.equal(f.p().turns,3);
+});
+test('a legacy pending stage reassigned to the reviewer is retired on restart without a UI verdict',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,pass);
+  send(f,await f.claim('ui_reviewer'),pass);
+  await f.drain();
+  f.store.change(s=>{
+    const p=s.projects.p;
+    assert.equal(p.uiJob.stage,true);
+    p.uiReviewMode='combined';
+    delete p.bindings.ui_reviewer;
+    Object.assign(p.uiJob,{role:'reviewer',claimedBy:f.identities.reviewer.clientId});
+  });
+  const stale={...f.p().uiJob,projectId:'p',attemptId:f.p().uiJob.id};
+  assert.equal(ui.activeJob(f.p()),undefined);
+  assert.equal(f.desktop.claim(f.identities.reviewer,{dispatch:false}),null);
+  f.d.recover();
+  assert.equal(f.p().uiJob,undefined);
+  assert.equal(f.p().reviewStages.R1.uiReview,undefined);
+  assert.throws(()=>send(f,stale,pass),/Stale/);
+  assert.equal(await f.claim('reviewer'),null);
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  f.final(brain);
+  assert.equal(f.p().tasks.A.state,'accepted');
+  assert.equal(f.p().tasks.A.uiReview.reviewer,'ui_reviewer');
+});
+test('a legacy pending UI task preserves a functional rejection and charges no substitute work',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,defect);
+  f.store.change(s=>{
+    const p=s.projects.p;
+    p.uiReviewMode='combined';
+    delete p.bindings.ui_reviewer;
+    p.uiJob.role='reviewer';
+    p.tasks.A.functionReview.uiReview=pass;
+  });
+  f.d.recover();
+  const p=f.p();
+  assert.equal(p.uiJob,undefined);
+  assert.equal(p.tasks.A.repairs,1);
+  assert.equal(p.tasks.A.preReview.verdict,'needs_fix');
+  assert.equal(p.tasks.A.preReview.uiReview,undefined);
+  assert.equal(p.turns,2);
+  assert.equal((await f.claim('worker')).taskId,'A');
+});
+test('the designer cannot reuse an existing reviewer or brain identity in either join order',async t=>{
+  const f=await setup(t);
+  for (const role of ['reviewer','brain']) {
+    assert.throws(()=>f.desktop.attach({workspace:f.workspace,role:'ui_reviewer',clientId:f.identities[role].clientId,token:'c'.repeat(64)}),/own client/);
+  }
+  attach(f);
+  f.desktop.detach(f.identities.brain,undefined,'reviewer');
+  assert.throws(()=>f.desktop.attach({workspace:f.workspace,role:'reviewer',clientId:'another-reviewer',token:f.identities.ui_reviewer.token}),/own client/);
+});
+test('serial review holds dependencies and merges two failures into one repair',async t=>{
+  const f=await setup(t),j=await start(f,{independent:true,dependent:true});
+  assert.equal(await f.claim('ui_reviewer'),null);
+  send(f,j,{...defect,findings:[{key:'function',message:'功能缺陷'}]});
+  assert.equal(await f.claim('worker'),null);
+  assert.equal(f.p().tasks.A.repairs,0);
+  const design=await f.claim('ui_reviewer');
+  assert.equal(design.artifactId,j.artifactId);
+  assert.equal(design.scope,'task');
+  send(f,design,defect);
+  assert.equal(f.p().tasks.A.repairs,1);
+  assert.deepEqual(f.p().tasks.A.findings.map(i=>i.key),['function','ui:quality']);
+  const w=await f.claim('worker');
+  assert.equal(w.taskId,'A');
+  await f.submit(w);
+  send(f,await f.claim('reviewer'),pass);
+  assert.equal(await f.claim('worker'),null);
+  send(f,await f.claim('ui_reviewer'),pass);
+  assert.equal((await f.claim('worker')).taskId,'B');
+});
+test('detach keeps UI configured and replacement resumes the pending version at no additional charge',async t=>{
+  const f=await setup(t),j=await start(f);
+  send(f,j,pass);
+  const stale=await f.claim('ui_reviewer');
+  const turns=f.p().turns;
+  f.desktop.detach(f.identities.brain,undefined,'ui_reviewer');
+  assert.equal(ui.mode(f.p()),'independent');
+  assert.equal(ui.summary(f.p()).pending.waitingForDesigner,true);
+  assert.equal(f.p().tasks.A.stageHeld,undefined);
+  assert.equal(await f.claim('reviewer'),null);
+  assert.equal(await f.claim('brain'),null);
+  assert.throws(()=>send(f,stale,pass));
+  attach(f,'a');
+  const current=await f.claim('ui_reviewer');
+  assert.equal(current.attemptId,stale.attemptId);
+  assert.equal(f.p().turns,turns);
+  send(f,current,pass);
+  const stage=await f.claim('ui_reviewer');
+  assert.equal(stage.scope,'stage');
+  f.desktop.detach(f.identities.brain,undefined,'ui_reviewer');
+  assert.equal(await f.claim('brain'),null);
+  assert.equal(f.p().reviewStages.R1.state,'ui_review');
+  ui.disable(f.d,'p');
+  assert.match(f.p().reviewStages.R1.uiCancelled,/取消/);
+  assert.equal(f.p().tasks.A.uiReview.verdict,'pass');
+  assert.equal(f.p().reviewStages.R1.uiReview,undefined);
+  assert.throws(()=>send(f,stage,pass));
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  f.final(brain);
+  assert.equal(f.p().tasks.A.state,'accepted');
+});
+test('independent stage findings are mandatory for final acceptance',async t=>{
+  const f=await setup(t),j=await start(f);
+  send(f,j,pass);
+  send(f,await f.claim('ui_reviewer'),pass);
+  const stage=await f.claim('ui_reviewer');
+  assert.equal(stage.scope,'stage');
+  send(f,stage,defect);
+  const brain=await f.claim('brain');
+  assert.throws(()=>f.final(brain),/Missing stage UI issue/);
+  f.final(brain,{...f.verdict(brain,false),findings:[{...issue,key:'ui:quality'}]});
+  assert.equal(f.p().reviewStages.R1.issues[0].key,'stage:ui:quality');
+});
+test('missing evidence requests materials, then requires a version-bound brain exception',async t=>{
+  const f=await setup(t),j=await start(f);
+  send(f,j,pass);
+  send(f,await f.claim('ui_reviewer'),{verdict:'evidence',summary:'缺少拖拽录屏'});
+  const evidence=await f.claim('worker');
+  assert.equal(evidence.kind,'ui_evidence');
+  send(f,evidence,{materials:[],summary:'无运行环境'});
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'ui_decision');
+  assert.throws(()=>send(f,brain,{action:'downgrade',reason:'不能绕过'}));
+  send(f,brain,{action:'waive',reason:'仅此版本保留未验证项'});
+  assert.equal(f.p().tasks.A.uiReview.unverified,'缺少拖拽录屏');
+  assert.equal(f.p().tasks.A.repairs,0);
+  assert.equal((await f.claim('ui_reviewer')).scope,'stage');
+});
+test('task visual rejection alone blocks the next task even after functional approval',async t=>{
+  const f=await setup(t),j=await start(f,{dependent:true});
+  send(f,j,pass);
+  send(f,await f.claim('ui_reviewer'),defect);
+  const w=await f.claim('worker');
+  assert.equal(w.taskId,'A');
+  assert.equal(f.p().tasks.A.preReview.verdict,'needs_fix');
+  assert.match(w.prompt,/品质混淆/);
+});
+
+
+test('confirmed offline pauses the same claim until recovery while a temporary read failure keeps the owner',async t=>{
+  const f=await setup(t),j=await start(f,{independent:true});
+  const {Wake}=require('../runtime/core/wake.cjs');
+  let status='unknown';
+  const notices=[];
+  const w=new Wake(f.desktop,{read:async binding=>{
+    if (status==='unknown') throw Error('transient');
+    return {thread:{id:binding.threadId,cwd:f.workspace,status:{type:status},reachable:status==='idle'},turns:[]};
+  },send:async (binding,message)=>{notices.push({receiver:binding.threadId,message});return {};}});
+  t.after(()=>w.close());
+  f.store.change(s=>Object.assign(s.projects.p.bindings.ui_reviewer,{sessionId:'thread',provider:'codex',armed:true,
+    wake:{threadId:'thread',provider:'codex',workspace:f.workspace}}));
+  send(f,j,pass);
+  const original=await f.claim('ui_reviewer');
+  await w.probeDesigner(f.p());
+  assert.equal(f.p().uiJob.id,original.attemptId);
+  status='offline';
+  await w.probeDesigner(f.p());
+  assert.equal(f.p().uiJob.id,original.attemptId);
+  assert.match(ui.summary(f.p()).pending.reason,/离线/);
+  assert.equal(f.p().tasks.A.uiReview,undefined);
+  assert.equal(f.p().tasks.A.stageHeld,undefined);
+  assert.equal(await f.claim('ui_reviewer'),null);
+  assert.equal(await f.claim('reviewer'),null);
+  assert.equal(await f.claim('brain'),null);
+  assert.throws(()=>send(f,original,pass),/暂停/);
+  const turns=f.p().turns;
+  await w.scan();
+  assert.equal(notices.length,0);
+  status='idle';
+  await w.scan();
+  await w.scan();
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].receiver,'thread');
+  assert.match(notices[0].message,/TASK-DISPATCH-UI:/);
+  assert.equal(ui.summary(f.p()).pending.waitingForDesigner,false);
+  assert.equal((await f.claim('ui_reviewer')).attemptId,original.attemptId);
+  assert.equal(f.p().turns,turns);
+  send(f,original,pass);
+  assert.equal((await f.claim('ui_reviewer')).scope,'stage');
+});
+test('confirmed cancellation revokes the designer and pending invitations but preserves a functional rejection',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,defect);
+  const owned=await f.claim('ui_reviewer');
+  const p=f.p(),id=p.bindings.ui_reviewer.clientId;
+  const invite=require('../runtime/core/rebind-invitations.cjs').create(f.store,f.store.root,{projectId:p.id,binding:'ui_reviewer',clientId:id});
+  f.store.change(s=>{s.projects.p.bindings.ui_reviewer.uiOffline=true;});
+  ui.disable(f.d,p.id);
+  assert.equal(f.p().uiJob,undefined);
+  assert.equal(f.p().bindings.ui_reviewer,undefined);
+  assert.equal(f.p().rebindInvitations[invite.invitationId].status,'cancelled');
+  assert.throws(()=>send(f,owned,pass),/revoked/);
+  assert.equal(f.p().tasks.A.repairs,1);
+  assert.equal(f.p().tasks.A.preReview.verdict,'needs_fix');
+  assert.equal(f.p().tasks.A.uiReview,undefined);
+  assert.equal((await f.claim('worker')).taskId,'A');
+});
+test('restoring UI availability after a failed notification cannot reroute or complete the task',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,pass);
+  const first=f.p().uiJob.id;
+  f.store.change(s=>{s.projects.p.uiJob.wakeNotice={status:'failed',error:'not reachable'};});
+  f.d.tick();
+  assert.equal(ui.summary(f.p()).pending.waitingForDesigner,true);
+  assert.equal(await f.claim('reviewer'),null);
+  assert.equal(await f.claim('brain'),null);
+  assert.equal((await f.claim('ui_reviewer')).attemptId,first);
+  assert.equal(f.p().turns,3);
+  assert.equal(ui.summary(f.p()).pending.waitingForDesigner,false);
+});
+test('UI review survives service state reload without releasing dependent work',async t=>{
+  const f=await setup(t),r=await start(f,{independent:true,dependent:true});
+  send(f,r,pass);
+  const owned=await f.claim('ui_reviewer');
+  f.store.state=JSON.parse(fs.readFileSync(f.store.file,'utf8'));
+  f.d.recover();
+  assert.equal(await f.claim('worker'),null);
+  assert.equal((await f.claim('ui_reviewer')).attemptId,owned.attemptId);
+  send(f,owned,pass);
+  assert.equal((await f.claim('worker')).taskId,'B');
+});
+test('dispute outcome records a reason, keeps the separate functional decision and rejects stale input',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,pass);
+  send(f,await f.claim('ui_reviewer'),{...defect,verdict:'disputed'});
+  const decision=await f.claim('brain');
+  assert.throws(()=>send(f,{...decision,artifactId:'stale'},{action:'downgrade',reason:'过期'}));
+  send(f,decision,{action:'downgrade',reason:'本场景为未鉴定物品，不展示品质'});
+  const review=f.p().tasks.A.uiReview;
+  assert.equal(review.suggestions.length,3);
+  assert.equal(review.decision.action,'downgrade');
+  assert.equal(f.p().tasks.A.stageHeld,true);
+});
+test('supplement can resolve a missing screen without a business repair',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,pass);
+  send(f,await f.claim('ui_reviewer'),{verdict:'evidence',summary:'补空背包'});
+  const job=await f.claim('worker');
+  const copy=ui.preview(f.desktop,f.identities.worker,job);
+  const file=path.join(copy.cwd,'demo.txt');
+  fs.writeFileSync(file,'test fixture');
+  send(f,job,{materials:[file],summary:'已补空状态'});
+  const again=await f.claim('ui_reviewer');
+  assert.equal(again.artifactId,r.artifactId);
+  assert.deepEqual(again.materials,[file]);
+  send(f,again,pass);
+  assert.equal(f.p().tasks.A.repairs,0);
+  assert.equal(f.p().tasks.A.stageHeld,true);
+});
+
+
+test('UI wake is delivered once per assignment and a late response cannot repeat a verdict',async t=>{
+  const f=await setup(t),r=await start(f,{independent:true});
+  const notices=[];
+  const {Wake}=require('../runtime/core/wake.cjs');
+  const wake=new Wake(f.desktop,{
+    read:async b=>({thread:{id:b.threadId,cwd:f.workspace,status:{type:'idle'}},turns:[]}),
+    send:async (_b,message)=>{ notices.push(message); return {}; }
+  });
+  t.after(()=>wake.close());
+  f.store.change(s=>Object.assign(s.projects.p.bindings.ui_reviewer,{sessionId:'designer',provider:'codex',armed:true,
+    wake:{provider:'codex',workspace:f.workspace,threadId:'designer'}}));
+  send(f,r,pass);
+  await wake.scan();
+  await wake.scan();
+  assert.equal(notices.length,1,JSON.stringify(f.p().uiJob?.wakeNotice));
+  assert.match(notices[0],/TASK-DISPATCH-UI:/);
+  const job=await f.claim('ui_reviewer');
+  assert.throws(()=>send(f,{...job,role:'worker'},pass),/identity/);
+  send(f,job,pass);
+  assert.throws(()=>send(f,job,defect),/conflicting/);
+  assert.equal(f.p().tasks.A.repairs,0);
+  await f.drain();
+  await wake.scan();
+  assert.equal(notices.length,2);
+  assert.notEqual(notices[0],notices[1]);
+});
+test('independent designer skips unflagged work and reserves two turns for UI tasks',async t=>{
+  const f=await setup(t);
+  attach(f);
+  f.task('A',{maxAttempts:3});
+  f.task('B',{uiReviewRequired:true,maxAttempts:4});
+  assert.throws(()=>f.register(f.definition(['B'])),/budget/);
+  f.register(f.definition(['A']));
+  await f.execute('A');
+  assert.equal(f.p().uiJob,undefined);
+  const brain=await f.claim('brain');
+  assert.equal(brain.kind,'stage_review');
+  f.final(brain);
+  assert.equal(f.p().turns,3);
+});
+test('UI budget extension releases a pending supplementary review without duplicate charges',async t=>{
+  const f=await setup(t),r=await start(f);
+  send(f,r,pass);
+  send(f,await f.claim('ui_reviewer'),{verdict:'evidence',summary:'弹窗截图'});
+  const task=f.p().tasks.A;
+  f.store.change(s=>{s.projects.p.tasks.A.maxAttempts=3;});
+  await assert.rejects(f.claim('worker'),/额度/);
+  f.desktop.taskBudget(f.identities.brain,{taskId:task.id,additionalAttempts:4,reason:'补证'});
+  const job=await f.claim('worker');
+  assert.equal((await f.claim('worker')).attemptId,job.attemptId);
+  assert.equal(f.p().turns,4);
+});

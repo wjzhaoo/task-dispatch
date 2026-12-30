@@ -18,7 +18,7 @@ function recoverStandby(store, project) {
   if (last?.type === 'reset_task' && last.resetId) {
     const tasks = Object.values(project.tasks).filter(t => t.lastResetId === last.resetId && (!project.goals || t.goalId === project.activeGoalId));
     if (!tasks.length) return;
-    const members = new Set(['brain', 'reviewer', ...tasks.map(t => bindingKey({ role: 'worker', workerId: t.currentWorkerId }))]);
+    const members = new Set(['brain', 'reviewer', 'ui_reviewer', ...tasks.map(t => bindingKey({ role: 'worker', workerId: t.currentWorkerId }))]);
     eligible = idle.filter(([key]) => members.has(key));
   } else if (last?.type === 'goal_completed' && !project.activeGoalId && project.goals?.[last.goalId]?.state === 'completed') {
     const attempts = Object.values(project.tasks).filter(t => t.goalId === last.goalId).flatMap(t => t.attempts);
@@ -93,6 +93,8 @@ function carryHistory(t) {
 }
 
 function invalidate(store, state, q, affected, batches, resetId, at, automatic) {
+  if (q.uiJob && (affected.includes(q.uiJob.taskId) || batches.some(b=>b.id===q.uiJob.roundId)))
+    require('./ui-review.cjs').archive(q,q.uiJob,{outcome:'reset'});
   const sources = activities.taskSources(affected.map(key => q.tasks[key]));
   for (const batch of batches) {
     const round = q.reviewStages[batch.id];
@@ -101,7 +103,7 @@ function invalidate(store, state, q, affected, batches, resetId, at, automatic) 
     if (round.attempt && !round.attempt.settled) Object.assign(round.attempt,{settled:true,settledAt:at,outcome:'reset'});
   }
   const keep = ['id','goalId','title','instructions','acceptance','allowedPaths','dependsOn','validationProfile',
-    'userConstraints','constraintDecisions','taskLogPath'];
+    'userConstraints','constraintDecisions','taskLogPath','uiReviewRequired','uiReviewAdded','uiReviewReason','uiRefs','uiAttempts'];
   for (const key of affected) {
     const old = q.tasks[key];
     const definition = Object.fromEntries(keep.filter(k => old[k] !== undefined).map(k => [k, old[k]]));

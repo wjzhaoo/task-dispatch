@@ -4,7 +4,7 @@ import { commandLabels, lifecycleActions, needsDialog, retryChoice, submitLabel,
 // [AI-added] 2026-09-19 00:25: Unified single-port console SPA. Home view renders the system project catalog; project view talks to the owning service through the catalog gateway (/catalog/api/p/<key>/*). Text-only rendering; authenticated same-origin monitoring and controls.
 const $ = id => document.getElementById(id);
 let csrf = null, ctx = null, homeTimer = null, homeProjects = [], openedEntry = null;
-const labels = { brain:'大脑',worker:'执行员',reviewer:'初审端',ready:'待执行',running:'执行中',review_ready:'待审核',reviewing:'审核中',accepted:'已通过',resolved:'已由后续任务解决',blocked:'阻塞',uncertain:'需核实',settled:'已结算',claimed:'已领取',prepared:'已派发',pending:'等待重试',sent:'已送达',sending:'发送中',armed:'已获待命授权',not_parked:'未 park',unconfigured:'未配置',unknown:'未知',recent:'最近有通信',unreachable:'不可达',idle:'空闲',active:'活动',busy:'忙碌',listening:'监听有效',ended:'会话结束',paused:'已暂停',completed:'已完成',waiting:'等待启动',started:'已启动',wait:'阻塞等待',claim_stalled:'领取停滞',wake_reminder_requested:'再次提醒',service_started:'服务启动',service_stopping:'服务停止',desktop_request:'端请求',connection_state:'连接变化',task_state:'任务变化',attempt_state:'执行阶段',wake_state:'唤醒变化',host_observation:'宿主观测',operator_started:'管理操作开始',operator_completed:'管理操作结果',project_state:'项目变化',desktop_attached:'端已绑定',desktop_detached:'端已解绑',attempt_prepared:'任务已派发',worker_submitted:'执行员已提交',review_decision:'审核结果',task_resolved:'任务已由替代任务解决',task_revised:'任务契约已修订',planning_state:'收尾状态',project_registered:'项目登记',task_created:'任务登记',work_started:'开始协作',rebind_invitation_created:'改绑邀请已创建',rebind_invitation_claimed:'改绑邀请已领取',rebind_invitation_completed:'改绑邀请已完成',rebind_invitation_cancelled:'改绑邀请已取消',rebind_invitation_expired:'改绑邀请已过期',archive_project:'归档项目',restore_project:'恢复归档项目',delete_project:'永久删除项目',reset_task:'完全重置任务' };
+const labels = { brain:'大脑',worker:'执行员',reviewer:'初审端',ui_reviewer:'UI 设计审核员',ui_review:'UI 审核中',ui_waiting:'等待设计师接入',ui_cancelled:'UI 审核已取消',ui_disabled:'已取消设计师配置',ui_resumed:'UI 审核已恢复',ui_decision:'等待大脑裁决',ui_evidence:'等待补充材料',ready:'待执行',running:'执行中',review_ready:'待审核',reviewing:'审核中',accepted:'已通过',resolved:'已由后续任务解决',blocked:'阻塞',uncertain:'需核实',settled:'已结算',claimed:'已领取',prepared:'已派发',pending:'等待重试',sent:'已送达',sending:'发送中',armed:'已获待命授权',not_parked:'未 park',unconfigured:'未配置',unknown:'未知',recent:'最近有通信',unreachable:'不可达',idle:'空闲',active:'活动',busy:'忙碌',listening:'监听有效',ended:'会话结束',paused:'已暂停',completed:'已完成',waiting:'等待启动',started:'已启动',wait:'阻塞等待',claim_stalled:'领取停滞',wake_reminder_requested:'再次提醒',service_started:'服务启动',service_stopping:'服务停止',desktop_request:'端请求',connection_state:'连接变化',task_state:'任务变化',attempt_state:'执行阶段',wake_state:'唤醒变化',host_observation:'宿主观测',operator_started:'管理操作开始',operator_completed:'管理操作结果',project_state:'项目变化',desktop_attached:'端已绑定',desktop_detached:'端已解绑',attempt_prepared:'任务已派发',worker_submitted:'执行员已提交',review_decision:'审核结果',task_resolved:'任务已由替代任务解决',task_revised:'任务契约已修订',planning_state:'收尾状态',project_registered:'项目登记',task_created:'任务登记',work_started:'开始协作',rebind_invitation_created:'改绑邀请已创建',rebind_invitation_claimed:'改绑邀请已领取',rebind_invitation_completed:'改绑邀请已完成',rebind_invitation_cancelled:'改绑邀请已取消',rebind_invitation_expired:'改绑邀请已过期',archive_project:'归档项目',restore_project:'恢复归档项目',delete_project:'永久删除项目',reset_task:'完全重置任务' };
 const label = x => labels[x] || x || '—';
 Object.assign(labels, { goal_created:'目标已创建', goal_queued:'目标已排队', goal_started:'目标已开始', goal_completed:'目标已完成', goal_cancelled:'目标已取消', goal_state:'目标状态', queued:'排队中', cancelled:'已取消', draft:'待开始' });
 // [AI-added] 2026-09-21 09:38: Resolved historical failures are terminal but remain distinct from accepted work.
@@ -492,8 +492,8 @@ function renderProject() {
     onGoalAction: async (project, goal, action) => openCommand(action, null, { goalId: goal.id }),
     onConfigure: project => {
       const { instanceId, revision } = ctx.snapshot;
-      openTeamSettings({ project, onSave: async workers => {
-        const result = await papi('commands', { method: 'POST', body: JSON.stringify({ commandId: crypto.randomUUID(), instanceId, revision, projectId: project.id, action: 'configure-team', workers, confirmed: true }) });
+      openTeamSettings({ project, onSave: async (workers,uiReviewMode) => {
+        const result = await papi('commands', { method: 'POST', body: JSON.stringify({ commandId: crypto.randomUUID(), instanceId, revision, projectId: project.id, action: 'configure-team', workers, uiReviewMode, confirmed: true }) });
         if (!result.ok) throw Error(result.error);
         await refresh();
       } });
@@ -540,7 +540,7 @@ function renderProject() {
     const e = node('button', endpointName(c), 'node ' + statusTone(activity?.phase || (c.armed ? 'armed' : 'unknown')) + (activity?.claimed ? ' is-working' : ''));
     e.append(node('small', activity ? [activity.label, activity.subject].filter(Boolean).join(' · ') : c.handoverPending ? '等待安全交接' : c.armed ? '已待命' : '已绑定', 'node-status'));
     e.onclick = () => selectConnection(c.id);
-    (c.role === 'brain' ? brainNodes : c.role === 'reviewer' ? reviewerNodes : workerNodes).append(e);
+    (c.role === 'brain' ? brainNodes : ['reviewer','ui_reviewer'].includes(c.role) ? reviewerNodes : workerNodes).append(e);
   }
   if (!brainNodes.childNodes.length) brainNodes.append(node('div', '大脑待接入', 'node'));
   if (!reviewerNodes.childNodes.length) reviewerNodes.append(node('div', '初审端待接入', 'node'));
@@ -618,7 +618,7 @@ function renderTasks(board) {
   if (ctx?.tab !== 'tasks' || !$('tasks')) return;
   const project = currentProject() || {}, options = boardOptions();
   board ||= buildBoard(project);
-  const signature = JSON.stringify([ctx.snapshot?.instanceId, project.id, project.tasks, project.goals, project.reviewStages,
+  const signature = JSON.stringify([ctx.snapshot?.instanceId, project.id, project.tasks, project.goals, project.uiReview, project.reviewStages,
     project.readOnly, project.archivedAt, board.work.map(w => [w.connection.id, w.phase, w.subject, w.taskIds]), options]);
   if (ctx.taskSignature === signature) return;
   ctx.taskSignature = signature;
@@ -627,6 +627,14 @@ function renderTasks(board) {
     stage:id => { $('task-stage').value = id; $('task-filter').value = 'all'; $('task-search').value = ''; renderTasks(); }
   }, board);
   renderTaskDetail(board);
+}
+function uiRows(review) {
+  if (!review) return [];
+  return [['UI 审核', (review.unverified?'保留未验证项':review.verdict==='pass'?'通过':'需返修')+' · '+label(review.reviewer)+' · '+review.summary],
+    ...[[ '画面依据',review.evidence ],['严重问题',review.findings?.map(f=>f.message)],['设计建议',review.suggestions]]
+      .filter(([,items])=>items?.length).map(([title,items])=>[title,items.join('；')]),
+    ...(review.fallback?[['历史交接原因',review.fallback]]:[]),
+    ...(review.decision?[['大脑裁决',review.decision.reason]]:[])];
 }
 function renderTaskDetail(board) {
   const box = $('task-detail');
@@ -641,7 +649,14 @@ function renderTaskDetail(board) {
   const span = taskSpan(t), progress = taskProgress(t, board.reviews.get(t.id), owner);
   const elapsed = elapsedNode(span, clockTime());
   elapsed.title = '含审核、等待、暂停与返修';
+  const ui=currentProject().uiReview?.pending;
   box.replaceChildren(heading, detailRows([['任务', t.title],
+    ...(currentProject().uiReview?.mode==='independent' && (t.uiReviewRequired||t.uiReviewAdded)?[['UI 审核来源',[t.uiReviewRequired?'大脑标记':'',t.uiReviewAdded?t.uiReviewReason:''].filter(Boolean).join('、')]]:[]),
+    ...(ui?.taskId===t.id?[['UI 待办',[ui.waitingForDesigner?'等待设计师接入':label(ui.kind),label(ui.role),ui.reason].filter(Boolean).join(' · ')]]:[]),
+    ...(t.uiDetails?.functional?[['功能初审',t.uiDetails.functional]]:[]),
+    ...(t.uiDetails?.history?.length?[['审核记录',t.uiDetails.history.join('；')]]:[]),
+    ...(t.uiDetails?.cancelled?[['UI 审核已取消',t.uiDetails.cancelled]]:[]),
+    ...uiRows(t.uiReview),
     ['当前进度', progress.text], ...(progress.report?.at ? [['进度上报时间', fullTime(progress.report.at)]] : []),
     ['任务历时（含等待）', elapsed], ['首次派发', span.start ? fullTime(span.start) : '—'],
     ...(terminalTask(t) ? [['结束时间', span.end ? fullTime(span.end) : '—']] : []),
@@ -835,7 +850,8 @@ function impact() {
     'cancel-goal': '取消这个尚未开始的目标，保留历史记录。',
     retry: task?.state === 'uncertain' ? '请先停止旧会话及后台执行，再点击下方按钮重试。' : '按所选方式重新排队。',
     'rebind-invite': $('rebind-mode').value === 'recover' ? '请先停止旧会话。新成员接入时将接管在途任务。' : '生成一次性邀请；旧会话有在途任务时，等待其结算后交接。',
-    detach: '解除这个成员的连接；服务会阻止解绑仍在执行任务的成员。',
+    'disable-ui-review': '取消本项目的 UI 设计审核员配置，解除该会话的绑定并作废邀请。未完成的设计审核将取消，流程按已有功能初审结论继续。已完成的设计结论保留。后续任务不再派发设计审核。',
+    detach: ctx.commandTarget.binding === 'ui_reviewer' ? '仅断开设计师会话，保留角色配置。相关审核会等待重新接入。' : '解除这个成员的连接；服务会阻止解绑仍在执行任务的成员。',
     stop: '停止此项目服务并断开连接。可从项目目录重新启动服务。',
     'finish-project': '结束整个项目，等待中的成员退出。仍有未完成目标或任务时服务会拒绝操作。',
     'task-budget': '为这个任务增加可用的尝试次数。', assign: '将这个任务交给所选执行员。',
@@ -1107,8 +1123,8 @@ function renderEvidenceSummaryV2(projects) {
     for (const activity of usage.activityGroups || []) body.append(node('p', ({ planning:'规划', troubleshooting:'排障', other:'其他' }[activity.kind] || activity.kind) + ' · ' + activity.source + ' · ' + (activity.endedAt ? '已结束' : '未结束') + ' · 输入 ' + (activity.usage?.inputTokens ?? '未知') + ' / 输出 ' + (activity.usage?.outputTokens ?? '未知') + ' · ' + activity.observation.message));
     body.append(node('p', '阶段集中终审'));
     for (const batch of project.reviewStages?.rounds || []) {
-      const states = { collecting:'成员准备中', preparing:'复合候选验证中', ready:'等待大脑领取', reviewing:'大脑审核中', blocked:'需要处理', completed:'本轮已终审', cancelled:'已取消', reset:'已重置' };
-      body.append(detailRows([['阶段轮次', batch.stageId + ' / ' + batch.id + ' · ' + batch.milestone + ' · ' + ({pass:'阶段通过',needs_fix:'待追加修复',blocked:'阶段未验收'}[batch.verdict]||'执行中') + ' · ' + (states[batch.state] || batch.state)], ['成员', batch.members.map(member => member.taskId + '：' + (member.held ? '初审通过，等待阶段终审' : label(member.state))).join('；')], ['候选版本', batch.compositeArtifactHash || '尚未冻结'], ['阶段终审', batch.attempt ? batch.attempt.id + ' · ' + (batch.attempt.settled ? '已结算' : batch.attempt.claimedAt ? '已领取' : '未领取') : '尚未准备'], ['等待 / 异常', batch.error || batch.wakeNotice?.error || '无'], ['待解决问题', (batch.issues || []).map(issue => issue.key + '：' + issue.message).join('；') || '无'], ['分项结论', batch.results ? batch.results.map(result => result.taskId + '：' + ({ pass:'通过', needs_fix:'需修复', blocked:'阻塞' }[result.verdict] || result.verdict)).join('；') : '尚无结论']]));
+      const states = { ui_review:batch.waitingForDesigner?'等待设计师接入':'整合版 UI 审核中', collecting:'成员准备中', preparing:'复合候选验证中', ready:'等待大脑领取', reviewing:'大脑审核中', blocked:'需要处理', completed:'本轮已终审', cancelled:'已取消', reset:'已重置' };
+      body.append(detailRows([['阶段轮次', batch.stageId + ' / ' + batch.id + ' · ' + batch.milestone + ' · ' + ({pass:'阶段通过',needs_fix:'待追加修复',blocked:'阶段未验收'}[batch.verdict]||'执行中') + ' · ' + (states[batch.state] || batch.state)], ['成员', batch.members.map(member => member.taskId + '：' + (member.held ? '初审通过，等待阶段终审' : label(member.state))).join('；')], ...(batch.uiCancelled?[['UI 审核已取消',batch.uiCancelled]]:[]), ...uiRows(batch.uiReview), ['候选版本', batch.compositeArtifactHash || '尚未冻结'], ['阶段终审', batch.attempt ? batch.attempt.id + ' · ' + (batch.attempt.settled ? '已结算' : batch.attempt.claimedAt ? '已领取' : '未领取') : '尚未准备'], ['等待 / 异常', batch.error || batch.wakeNotice?.error || '无'], ['待解决问题', (batch.issues || []).map(issue => issue.key + '：' + issue.message).join('；') || '无'], ['分项结论', batch.results ? batch.results.map(result => result.taskId + '：' + ({ pass:'通过', needs_fix:'需修复', blocked:'阻塞' }[result.verdict] || result.verdict)).join('；') : '尚无结论']]));
     }
   }
   box.replaceChildren(summary, body);

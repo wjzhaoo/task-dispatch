@@ -74,5 +74,5 @@ function taskSources(tasks) {
   return sources;
 }
 
-function records(p){const items=[...Object.values(p.tasks||{}).flatMap(t=>[...(t.priorAttempts||[]),...(t.attempts||[])].map(r=>({kind:'attempt',taskId:t.id,key:'attempt:'+r.id,record:r}))),...Object.values(p.brainActivities||{}).map(r=>({kind:'activity',key:'activity:'+r.id,record:r})),...Object.values(p.reviewStages||{}).flatMap(b=>[...(b.attemptHistory||[]),...(b.attempt?[b.attempt]:[])].map(r=>({kind:'stage',roundId:b.id,key:'stage:'+r.id,record:r})))];return [...new Map(items.map(item=>[item.key,item])).values()];}
+function records(p){const items=[...Object.values(p.tasks||{}).flatMap(t=>[...(t.priorAttempts||[]),...(t.uiAttempts||[]).filter(r=>r.claimedAt),...(t.attempts||[])].map(r=>({kind:'attempt',taskId:t.id,key:'attempt:'+r.id,record:r}))),...Object.values(p.brainActivities||{}).map(r=>({kind:'activity',key:'activity:'+r.id,record:r})),...Object.values(p.reviewStages||{}).flatMap(b=>[...(b.attemptHistory||[]),...(b.attempt?[b.attempt]:[])].map(r=>({kind:'stage',roundId:b.id,key:'stage:'+r.id,record:r})))];return [...new Map(items.map(item=>[item.key,item])).values()];}
 module.exports={start,end,autoId,autoStart,autoEnd,records,finishSources,taskSources};
